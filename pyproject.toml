@@ -1,0 +1,13 @@
+[project]
+name = "humawubi-scripts"
+version = "0.1.0"
+description = "Verification and maintenance scripts for Huma Wubi Native"
+requires-python = ">=3.11"
+dependencies = [
+    "adbutils>=2.12.0",
+    "jsonschema>=4.26.0",
+    "loguru>=0.8.0",
+]
+
+[tool.uv]
+package = false

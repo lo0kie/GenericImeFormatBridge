@@ -1,0 +1,37 @@
+# 临时产物统一放根目录 .temp/
+.temp/
+
+# Gradle / Kotlin / AGP 构建缓存与输出
+.gradle/
+.kotlin/
+**/build/
+**/.cxx/
+**/.externalNativeBuild/
+**/cmake-build-*/
+local.properties
+.venv/
+.python-version
+__pycache__/
+# 构建期生成到 build/generated，源码目录不应保留旧副本
+app/src/main/assets/genericime_native.so
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+*.swp
+*.swo
+*~
+
+# 系统文件与常见临时备份
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
