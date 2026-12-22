@@ -82,7 +82,11 @@ android {
         }
     }
     buildTypes {
-        debug { versionNameSuffix = "-debug" }
+        debug {
+            versionNameSuffix = "-debug"
+            // Allow debug APK to update-install over the release-signed module on device.
+            if (releaseStorePath != null) signingConfig = signingConfigs.getByName("release")
+        }
         release {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
