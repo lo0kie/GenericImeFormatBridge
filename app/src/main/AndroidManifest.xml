@@ -5,6 +5,7 @@
     </queries>
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:description="@string/module_description"
         android:label="@string/app_name"
         android:supportsRtl="true">

@@ -4,7 +4,4 @@
     <string-array name="xposed_scope">
         <item>com.oplus.keyboard</item>
     </string-array>
-    <string name="import_schema_action">导入自定义方案</string>
-    <string name="import_schema_desc">通过 ZIP 或 TXT 文件导入自定义输入方案</string>
-    <string name="import_schema_hint">支持 .zip 方案包或 .txt 码表</string>
 </resources>
