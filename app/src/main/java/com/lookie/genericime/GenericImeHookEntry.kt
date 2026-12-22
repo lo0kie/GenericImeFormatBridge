@@ -60,6 +60,11 @@ object GenericImeHookEntry : YukiHookXposedModule {
             }.onFailure {
                 GenericLog.e("install clipboardCapacityHook failed target=$TARGET", it)
             }
+            runCatching {
+                ShortCodePriorityHook.install(loader)
+            }.onFailure {
+                GenericLog.e("install shortCodePriorityHook failed target=$TARGET", it)
+            }
         }
     }
 
@@ -68,6 +73,7 @@ object GenericImeHookEntry : YukiHookXposedModule {
         WubiSettingsHook.dispose()
         KeyboardSwitcherLabelHook.dispose()
         ClipboardCapacityHook.dispose()
+        ShortCodePriorityHook.dispose()
         YukiHookBridge.dispose()
         GenericLog.i("YukiHook generational state disposed")
     }

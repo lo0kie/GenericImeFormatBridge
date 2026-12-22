@@ -41,6 +41,7 @@ internal object WubiSettingsHook {
     private const val IMPORT_KEY = "genericime_import_format"
     private const val IMPORTING_KEY = "genericime_importing_placeholder"
     private const val Z_WILDCARD_KEY = "genericime_z_wildcard"
+    private const val SHORT_CODE_PRIORITY_KEY = "genericime_short_code_priority"
     private const val SLOT_KEY_PREFIX = "genericime_format_slot_"
     private const val REQUEST_OPEN_DOCUMENT = 0x47454D31 // "GEM1"
     private const val MAX_SLOTS = 3
@@ -563,6 +564,7 @@ internal object WubiSettingsHook {
                 if (inSettingsCategory) profile.settingsCategoryKey else parentName,
         )
         ensureZWildcardSwitch(context, fragment, settingsParent, reflection)
+        ensureShortCodePrioritySwitch(context, fragment, settingsParent, reflection)
 
         currentFragment = fragment
         val registry = runCatching { SchemeRegistryStore.read() }
@@ -792,6 +794,51 @@ internal object WubiSettingsHook {
             }
         },
     )
+
+    private fun ensureShortCodePrioritySwitch(
+        context: Context,
+        fragment: Any,
+        parent: Any,
+        reflection: Reflection,
+    ) {
+        val preference = findPreference(fragment, reflection, SHORT_CODE_PRIORITY_KEY) ?: run {
+            val created = reflection.switchConstructor.newInstance(context)
+            reflection.setKey.invoke(created, SHORT_CODE_PRIORITY_KEY)
+            reflection.setPersistent.invoke(created, false)
+            val added = reflection.addPreference.invoke(parent, created)
+            Log.i(TAG, "$FIELD: addPreference key=$SHORT_CODE_PRIORITY_KEY result=$added")
+            created
+        }
+        reflection.setTitle.invoke(preference, "简码优先")
+        reflection.setSummary.invoke(preference, "按虎码官方码表顺序排列简码候选")
+        val enabled = ShortCodePriorityHook.isEnabled()
+        reflection.setChecked.invoke(preference, enabled)
+        val listener = Proxy.newProxyInstance(
+            reflection.changeListenerClass.classLoader,
+            arrayOf(reflection.changeListenerClass),
+            InvocationHandler { proxy, method, args ->
+                when (method.name) {
+                    reflection.changeCallback.name -> {
+                        val next = args?.getOrNull(1) as? Boolean
+                        if (next == null) {
+                            false
+                        } else {
+                            val ok = ShortCodePriorityHook.setEnabled(next)
+                            GenericLog.i("$FIELD: short_code_priority toggle enabled=$next applied=$ok")
+                            logUi("short_code_priority", SHORT_CODE_PRIORITY_KEY, 0, "enabled=$next applied=$ok")
+                            ok
+                        }
+                    }
+                    "equals" -> proxy === args?.firstOrNull()
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "$FIELD:short-code-priority-listener"
+                    else -> null
+                }
+            },
+        )
+        reflection.setOnPreferenceChangeListener.invoke(preference, listener)
+        GenericLog.i("$FIELD: short_code_priority switch ready key=$SHORT_CODE_PRIORITY_KEY enabled=$enabled")
+    }
 
     private fun newClickListener(
         reflection: Reflection,

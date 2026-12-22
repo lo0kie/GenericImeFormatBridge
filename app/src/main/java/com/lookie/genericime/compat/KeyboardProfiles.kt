@@ -122,6 +122,7 @@ internal data class KeyboardProfile(
     val schemesDir: String get() = "$genericimeDir/schemes"
     val stateFile: String get() = "$genericimeDir/schema_state.json"
     val zWildcardStateFile: String get() = "$filesDir/genericime_settings/z_wildcard_enabled"
+    val shortCodePriorityStateFile: String get() = "$filesDir/genericime_settings/short_code_priority_enabled"
     val nativeLibraryDir: String get() = "$filesDir/native"
     val stagingFile: String get() = "$resourcesDir/$stagingName"
     val formatParams: Map<String, String>
