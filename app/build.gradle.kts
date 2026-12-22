@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.serialization")
+    id("com.google.devtools.ksp")
 }
 
 import java.util.Properties
@@ -54,6 +55,11 @@ android {
         buildConfig = true
     }
 
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -88,20 +94,46 @@ android {
     packaging {
         dex { useLegacyPackaging = true }
         jniLibs { useLegacyPackaging = true }
-        resources { excludes += setOf("META-INF/*.version") }
+        resources {
+            excludes += setOf(
+                "META-INF/*.version",
+                "META-INF/com/android/build/gradle/app-metadata.properties",
+                "META-INF/version-control-info.textproto",
+                "kotlin-tooling-metadata.json",
+            )
+        }
     }
 
     sourceSets {
-        getByName("debug").assets.srcDir(
-            File(layout.buildDirectory.get().asFile, "generated/genericime-assets/debug")
+        getByName("debug").assets.directories.add(
+            File(layout.buildDirectory.get().asFile, "generated/genericime-assets/debug").absolutePath
         )
-        getByName("release").assets.srcDir(
-            File(layout.buildDirectory.get().asFile, "generated/genericime-assets/release")
+        getByName("release").assets.directories.add(
+            File(layout.buildDirectory.get().asFile, "generated/genericime-assets/release").absolutePath
         )
     }
 
-    lint { disable += setOf("ChromeOsAbiSupport", "MissingApplicationIcon", "PropertyEscape") }
-
+    lint {
+        // Intentional LSPosed module patterns: hidden ActivityThread API, host resource
+        // lookups, fixed host data paths, native asset/shared-library loading, shell
+        // pending-file sharing, exported command receiver/provider, and no launcher icon.
+        disable += setOf(
+            "ChromeOsAbiSupport",
+            "MissingApplicationIcon",
+            "PropertyEscape",
+            "PrivateApi",
+            "DiscouragedPrivateApi",
+            "DiscouragedApi",
+            "SdCardPath",
+            "UnsafeNativeCodeLocation",
+            "UnsafeDynamicallyLoadedCode",
+            "SetWorldReadable",
+            "SetWorldWritable",
+            "ExportedReceiver",
+            "ExportedContentProvider",
+            "ReplaceWithResourcesExtension",
+        )
+    }
 }
 
 listOf("debug", "release").forEach { variant ->
@@ -144,14 +176,22 @@ listOf("debug", "release").forEach { variant ->
 
 kotlin {
     compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         allWarningsAsErrors = true
+        freeCompilerArgs.add("-Xno-param-assertions")
+        freeCompilerArgs.add("-Xjsr305=strict")
     }
 }
 
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation(platform("com.highcapable.yukihookapi:yukihook-bom:1.5.2"))
+    ksp(platform("com.highcapable.yukihookapi:yukihook-bom:1.5.2"))
+    implementation("com.highcapable.yukihookapi:yukihook-core")
+    implementation("com.highcapable.yukihookapi:yukihook-runtime-libxposed")
+    implementation("com.highcapable.yukihookapi:yukihook-extension-kavaref")
+    ksp("com.highcapable.yukihookapi:yukihook-compiler")
     implementation("androidx.core:core-ktx:1.20.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     testImplementation("junit:junit:4.13.2")
 }
