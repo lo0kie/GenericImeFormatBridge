@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to publish, e.g. v1.0.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Gradle wrapper
+        run: chmod +x gradlew
+
+      - name: Check tag matches app versionName
+        run: |
+          REF_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          TAG="${REF_TAG#v}"
+          ACTUAL="$(grep -E '^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "tag=$TAG versionName=$ACTUAL"
+          test "$TAG" = "$ACTUAL"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$ACTUAL" >> "$GITHUB_ENV"
+          echo "ASSET_NAME=GenericImeFormatBridge-$ACTUAL.apk" >> "$GITHUB_ENV"
+
+      - name: Run tests, lint and assemble debug
+        run: ./gradlew gate --no-daemon
+
+      - name: Decode production signing keystore
+        env:
+          GENERICIME_KEYSTORE_BASE64: ${{ secrets.GENERICIME_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$GENERICIME_KEYSTORE_BASE64"
+          echo "$GENERICIME_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/genericime-release.jks"
+          test -s "$RUNNER_TEMP/genericime-release.jks"
+
+      - name: Build signed release APK
+        env:
+          GENERICIME_KEYSTORE: ${{ runner.temp }}/genericime-release.jks
+          GENERICIME_KEYSTORE_PASSWORD: ${{ secrets.GENERICIME_KEYSTORE_PASSWORD }}
+          GENERICIME_KEY_ALIAS: ${{ secrets.GENERICIME_KEY_ALIAS }}
+          GENERICIME_KEY_PASSWORD: ${{ secrets.GENERICIME_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify signed release APK
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee apksigner.txt
+          "$AAPT2" dump badging "$APK" | tee badging.txt | grep -E "package:|application-label:"
+          grep -q "name='io.github.lo0kie.genericime'" badging.txt
+          grep -q "versionName='$VERSION_NAME'" badging.txt
+          EXPECTED_CERT="c8af3e916fbf612cdfa3614cd7dcd2dee3b86d00df03c3b3377bc7638d59feae"
+          ACTUAL_CERT="$(grep 'certificate SHA-256 digest:' apksigner.txt | head -n 1 | sed -E 's/.*digest: ([0-9a-f]+)/\1/')"
+          test "$ACTUAL_CERT" = "$EXPECTED_CERT"
+          cp "$APK" "$ASSET_NAME"
+          sha256sum "$ASSET_NAME" > "$ASSET_NAME.sha256"
+
+      - name: Generate release notes
+        run: |
+          PREV_TAG="$(git describe --tags --abbrev=0 "v${RELEASE_TAG}^" 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            git log --pretty=format:'- %s' "$PREV_TAG..HEAD" > release-notes.md
+          else
+            git log --pretty=format:'- %s' > release-notes.md
+          fi
+          {
+            echo ""
+            echo ""
+            echo "## Checksum"
+            echo '```text'
+            cat "$ASSET_NAME.sha256"
+            echo '```'
+          } >> release-notes.md
+
+      - name: Upload release assets as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            ${{ env.ASSET_NAME }}
+            ${{ env.ASSET_NAME }}.sha256
+            apksigner.txt
+            badging.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.RELEASE_TAG }}
+          body_path: release-notes.md
+          files: |
+            ${{ env.ASSET_NAME }}
+            ${{ env.ASSET_NAME }}.sha256
+          fail_on_unmatched_files: true

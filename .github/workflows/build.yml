@@ -1,0 +1,82 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Gradle wrapper
+        run: chmod +x gradlew
+
+      - name: Run tests, lint and assemble debug
+        run: ./gradlew gate --no-daemon
+
+      - name: Generate ephemeral CI signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/ci-release.jks" \
+            -storetype JKS -keyalg RSA -keysize 2048 -validity 1 \
+            -alias ci \
+            -dname "CN=CI Smoke, OU=Build, O=GenericIme, L=Local, ST=Local, C=CN" \
+            -storepass ci-store-pass -keypass ci-key-pass
+
+      - name: Smoke-build signed release APK
+        env:
+          GENERICIME_KEYSTORE: ${{ runner.temp }}/ci-release.jks
+          GENERICIME_KEYSTORE_PASSWORD: ci-store-pass
+          GENERICIME_KEY_ALIAS: ci
+          GENERICIME_KEY_PASSWORD: ci-key-pass
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify release smoke APK
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | grep -E "package:|application-label:"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload release smoke APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-smoke
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload lint and problem reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.sarif
+            build/reports/problems/problems-report.html
+          if-no-files-found: warn
