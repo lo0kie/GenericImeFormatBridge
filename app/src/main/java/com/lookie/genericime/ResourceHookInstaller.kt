@@ -1,0 +1,234 @@
+package com.lookie.genericime
+
+import android.content.Context
+import android.util.Log
+import com.lookie.genericime.compat.TargetRuntime
+import com.lookie.genericime.core.GenericImeRuntime
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import java.io.File
+import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.Continuation
+
+internal object ResourceHookInstaller {
+    private const val TAG = "GenericIme"
+    private val installed = AtomicBoolean(false)
+
+    fun install(module: XposedModule, loader: ClassLoader) {
+        if (!installed.compareAndSet(false, true)) return
+
+        hookResourceRefresh(module, loader)
+        hookKernelRestarts(module, loader)
+        hookVocabularyFiles(module, loader)
+    }
+
+    private fun hookResourceRefresh(module: XposedModule, loader: ClassLoader) {
+        val hook = TargetRuntime.current.resources
+        val clazz = hook.resourceUtilClasses.firstNotNullOfOrNull { findClass(it, loader) } ?: return
+        val methods = declaredMethods(clazz).filter { method ->
+            method.name in hook.resourceRefreshMethods && matchesResourceD(method)
+        }
+        if (methods.isEmpty()) {
+            Log.i(TAG, "${clazz.name}#${hook.resourceRefreshMethods}(Context,boolean,Continuation) not found")
+            return
+        }
+        for (method in methods) {
+            val label = "${clazz.name}#${method.name}(${method.parameterTypes.joinToString { it.simpleName }})"
+            Log.i(TAG, "found $label")
+            hook(module, method, label) { chain ->
+                val result = chain.proceed()
+                stage("resource refresh after")
+                result
+            }
+        }
+    }
+
+    private fun matchesResourceD(method: Method): Boolean {
+        val types = method.parameterTypes
+        if (types.size != 3) return false
+
+        var hasContext = false
+        var hasBoolean = false
+        var hasContinuation = false
+        for (type in types) {
+            if (!hasContext && (type == Context::class.java || Context::class.java.isAssignableFrom(type))) {
+                hasContext = true
+            }
+            if (!hasBoolean && (type == Boolean::class.javaPrimitiveType || type == Boolean::class.javaObjectType)) {
+                hasBoolean = true
+            }
+            if (!hasContinuation && (Continuation::class.java.isAssignableFrom(type) ||
+                        type.name == "kotlin.coroutines.jvm.internal.ContinuationImpl")) {
+                hasContinuation = true
+            }
+        }
+        return hasContext && hasBoolean && hasContinuation
+    }
+
+    private fun hookKernelRestarts(module: XposedModule, loader: ClassLoader) {
+        val hook = TargetRuntime.current.resources
+        val clazz = findClass(hook.kernelClass, loader) ?: return
+        val methods = declaredMethods(clazz)
+        for (name in hook.kernelRestartMethods) {
+            val targets = methods.filter { it.name == name && it.parameterTypes.isEmpty() }
+            if (targets.isEmpty()) {
+                Log.i(TAG, "${hook.kernelClass}#$name not found")
+                continue
+            }
+            for (method in targets) {
+                val label = "${hook.kernelClass}#$name"
+                Log.i(TAG, "found $label")
+                hook(module, method, label) { chain ->
+                    Log.i(TAG, "$name before")
+                    stage("$name before")
+                    val result = chain.proceed()
+                    Log.i(TAG, "$name after")
+                    stage("$name after")
+                    result
+                }
+            }
+        }
+    }
+
+    private fun hookVocabularyFiles(module: XposedModule, loader: ClassLoader) {
+        val hook = TargetRuntime.current.resources
+        val clazz = findClass(hook.vocabularyClass, loader) ?: return
+        val methods = declaredMethods(clazz)
+
+        val restore = methods.filter { method ->
+            method.name == hook.vocabularyRestoreMethod &&
+                method.parameterTypes.size == 2 &&
+                method.parameterTypes.all { it == File::class.java }
+        }
+        if (restore.isEmpty()) {
+            Log.i(TAG, "${hook.vocabularyClass}#${hook.vocabularyRestoreMethod}(File,File) not found")
+        } else {
+            for (method in restore) {
+                val label = "${hook.vocabularyClass}#${hook.vocabularyRestoreMethod}(File,File)"
+                Log.i(TAG, "found $label")
+                hook(module, method, label) { chain ->
+                    val args = safeArgs(chain)
+                    logFiles("I before", args)
+                    val result = chain.proceed()
+                    logFiles("I after", args)
+                    if (shouldRestore(args)) stage("I after restore")
+                    result
+                }
+            }
+        }
+
+        val delete = methods.filter { method ->
+            method.name == hook.vocabularyDeleteMethod &&
+                method.parameterTypes.size == 1 &&
+                method.parameterTypes[0] == String::class.java
+        }
+        if (delete.isEmpty()) {
+            Log.i(TAG, "${hook.vocabularyClass}#${hook.vocabularyDeleteMethod}(String) not found")
+        } else {
+            for (method in delete) {
+                val label = "${hook.vocabularyClass}#${hook.vocabularyDeleteMethod}(String)"
+                Log.i(TAG, "found $label")
+                hook(module, method, label) { chain ->
+                    val args = safeArgs(chain)
+                    logFiles("K before", args)
+                    val result = chain.proceed()
+                    logFiles("K after", args)
+                    if (shouldRestore(args)) stage("K after restore")
+                    result
+                }
+            }
+        }
+    }
+
+    private fun hook(
+        module: XposedModule,
+        method: Method,
+        label: String,
+        body: (XposedInterface.Chain) -> Any?,
+    ) {
+        runCatching {
+            module.hook(method)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain -> body(chain) }
+        }.onFailure {
+            Log.i(TAG, "hook install failed for $label: ${describe(it)}")
+        }
+    }
+
+    private fun findClass(name: String, loader: ClassLoader): Class<*>? {
+        return runCatching {
+            Class.forName(name, false, loader).also { Log.i(TAG, "found class $name") }
+        }.getOrElse {
+            Log.i(TAG, "class not found: $name (${describe(it)})")
+            null
+        }
+    }
+
+    private fun declaredMethods(clazz: Class<*>): Array<Method> {
+        return runCatching { clazz.declaredMethods }.getOrDefault(emptyArray())
+    }
+
+    private fun safeArgs(chain: XposedInterface.Chain): List<Any?> {
+        return runCatching { chain.args }.getOrDefault(emptyList())
+    }
+
+    private fun stage(where: String) {
+        runCatching {
+            GenericImeRuntime.stageIfPresent()
+        }.onFailure {
+            Log.i(TAG, "stageIfPresent failed at $where: ${describe(it)}")
+        }
+    }
+
+    private fun logFiles(phase: String, args: List<Any?>) {
+        args.forEachIndexed { index, value ->
+            when (value) {
+                is File -> logFile(phase, index, value, value.name)
+                is String -> logFile(phase, index, File(value), File(value).name)
+                else -> Log.i(TAG, "$phase arg$index=$value")
+            }
+        }
+    }
+
+    private fun logFile(phase: String, index: Int, file: File, name: String) {
+        Log.i(
+            TAG,
+            "$phase arg$index path=${file.absolutePath} name=$name " +
+                "exists=${file.exists()} size=${safeSize(file)} lastModified=${safeLastModified(file)}",
+        )
+    }
+
+    private fun shouldRestore(args: List<Any?>): Boolean {
+        if (!hasCustomState()) return false
+        val names = TargetRuntime.current.dictionaryNames
+        return args.any { value ->
+            val name = when (value) {
+                is File -> value.name
+                is String -> File(value).name
+                else -> null
+            }
+            name in names
+        }
+    }
+
+    private fun hasCustomState(): Boolean {
+        return runCatching {
+            val staged = File(GenericImeRuntime.STAGING)
+            staged.exists() && staged.length() >= 16
+        }.getOrDefault(false)
+    }
+
+    private fun safeSize(file: File): Long {
+        return runCatching { if (file.exists()) file.length() else -1L }.getOrDefault(-1L)
+    }
+
+    private fun safeLastModified(file: File): Long {
+        return runCatching { if (file.exists()) file.lastModified() else -1L }.getOrDefault(-1L)
+    }
+
+    private fun describe(throwable: Throwable): String {
+        return "${throwable.javaClass.simpleName}: ${throwable.message ?: ""}"
+    }
+
+}
