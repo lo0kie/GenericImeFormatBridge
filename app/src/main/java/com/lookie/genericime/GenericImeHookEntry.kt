@@ -55,6 +55,11 @@ object GenericImeHookEntry : YukiHookXposedModule {
             }.onFailure {
                 GenericLog.e("install keyboardSwitcherLabelHook failed target=$TARGET", it)
             }
+            runCatching {
+                ClipboardCapacityHook.install(loader)
+            }.onFailure {
+                GenericLog.e("install clipboardCapacityHook failed target=$TARGET", it)
+            }
         }
     }
 
@@ -62,6 +67,7 @@ object GenericImeHookEntry : YukiHookXposedModule {
         KeyboardHookInstaller.dispose()
         WubiSettingsHook.dispose()
         KeyboardSwitcherLabelHook.dispose()
+        ClipboardCapacityHook.dispose()
         YukiHookBridge.dispose()
         GenericLog.i("YukiHook generational state disposed")
     }
