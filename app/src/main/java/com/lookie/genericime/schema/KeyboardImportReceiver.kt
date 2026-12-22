@@ -4,13 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
+import android.app.Application
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.util.Log
 import com.lookie.genericime.core.ZWildcardController
 import com.lookie.genericime.core.GenericImeRuntime
-import io.github.libxposed.api.XposedModule
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,9 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 接收方案管理广播：导入 / 列表 / 切换 / 删除 / 恢复默认。
  * 所有命令统一输出 SCHEME_COMMAND 日志，便于 shell 侧解析。
  */
-internal class KeyboardImportReceiver(
-    private val module: XposedModule,
-) : BroadcastReceiver() {
+internal class KeyboardImportReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
@@ -56,7 +54,7 @@ internal class KeyboardImportReceiver(
         val uri = readUri(intent)
         val ok = if (uri != null) {
             runCatching {
-                SchemaImportCoordinator.importFromUri(uri, module, context, slot, name, format, formatVersion)
+                SchemaImportCoordinator.importFromUri(uri, context, slot, name, format, formatVersion)
             }
                 .onFailure { logError(action, slot, "importFromUri", it) }
                 .getOrDefault(false)
@@ -70,7 +68,7 @@ internal class KeyboardImportReceiver(
                 return
             }
             runCatching {
-                SchemaImportCoordinator.importFromPath(path, module, slot, name, format, formatVersion)
+                SchemaImportCoordinator.importFromPath(path, slot, name, format, formatVersion)
             }
                 .onFailure { logError(action, slot, "importFromPath", it) }
                 .getOrDefault(false)
@@ -87,7 +85,7 @@ internal class KeyboardImportReceiver(
     }
 
     private fun handleList(context: Context, action: String) {
-        val listing = runCatching { SchemaImportCoordinator.listSchemes(module) }
+        val listing = runCatching { SchemaImportCoordinator.listSchemes() }
             .onFailure { logError(action, null, "listSchemes", it) }
             .getOrDefault("")
         logCommand(action, null, "OK", "schemes=${listing.replace("\n", " | ")}")
@@ -102,7 +100,7 @@ internal class KeyboardImportReceiver(
 
     private fun handleSwitch(intent: Intent, action: String) {
         val slot = resolveTargetSlot(intent, action) ?: return
-        val ok = runCatching { SchemaImportCoordinator.switchScheme(slot, module) }
+        val ok = runCatching { SchemaImportCoordinator.switchScheme(slot) }
             .onFailure { logError(action, slot, "switchScheme", it) }
             .getOrDefault(false)
         logCommand(action, slot, if (ok) "OK" else "FAIL", "switch slot=$slot")
@@ -111,7 +109,7 @@ internal class KeyboardImportReceiver(
 
     private fun handleDelete(intent: Intent, action: String) {
         val slot = resolveTargetSlot(intent, action) ?: return
-        val ok = runCatching { SchemaImportCoordinator.deleteScheme(slot, module) }
+        val ok = runCatching { SchemaImportCoordinator.deleteScheme(slot) }
             .onFailure { logError(action, slot, "deleteScheme", it) }
             .getOrDefault(false)
         logCommand(action, slot, if (ok) "OK" else "FAIL", "delete slot=$slot")
@@ -119,7 +117,7 @@ internal class KeyboardImportReceiver(
     }
 
     private fun handleRestore(action: String) {
-        val ok = runCatching { SchemaImportCoordinator.restoreDefault(module) }
+        val ok = runCatching { SchemaImportCoordinator.restoreDefault() }
             .onFailure { logError(action, null, "restoreDefault", it) }
             .getOrDefault(false)
         logCommand(action, null, if (ok) "OK" else "FAIL", "restore default")
@@ -159,7 +157,7 @@ internal class KeyboardImportReceiver(
             logCommand(action, null, "REJECTED", "missing slot and schemaId")
             return null
         }
-        val listing = runCatching { SchemaImportCoordinator.listSchemes(module) }
+        val listing = runCatching { SchemaImportCoordinator.listSchemes() }
             .onFailure { logError(action, null, "listSchemes(schemaId)", it) }
             .getOrDefault("")
         // 优先从注册表精确反查（接收器运行在键盘进程，可直接读注册表）；
@@ -274,7 +272,7 @@ internal class KeyboardImportReceiver(
 
     private fun refreshRuntime() {
         runCatching {
-            GenericImeRuntime.prepare(module)
+            GenericImeRuntime.prepare()
             GenericImeRuntime.buildIfNeeded()
             GenericImeRuntime.stageIfPresent()
         }.onFailure { Log.e(TAG, "runtime build/stage failed after scheme command", it) }
@@ -305,8 +303,10 @@ internal class KeyboardImportReceiver(
 
         const val TAG = "GenericIme"
         private val registered = AtomicBoolean(false)
+        private var activeContext: Application? = null
+        private var activeReceiver: KeyboardImportReceiver? = null
 
-        fun register(module: XposedModule): Boolean {
+        fun register(): Boolean {
             if (!registered.compareAndSet(false, true)) return false
             val context = try {
                 val thread = Class.forName("android.app.ActivityThread")
@@ -335,7 +335,10 @@ internal class KeyboardImportReceiver(
                 addAction(ACTION_Z_WILDCARD)
             }
             runCatching {
-                context.registerReceiver(KeyboardImportReceiver(module), filter, Context.RECEIVER_EXPORTED)
+                val receiver = KeyboardImportReceiver()
+                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                activeContext = context.applicationContext as? Application
+                activeReceiver = receiver
             }.onFailure {
                 registered.set(false)
                 Log.e(TAG, "runtime receiver register failed", it)
@@ -343,6 +346,15 @@ internal class KeyboardImportReceiver(
             }
             Log.i(TAG, "runtime scheme-command receiver registered actions=${filter.countActions()}")
             return true
+        }
+
+        fun unregister() {
+            if (!registered.compareAndSet(true, false)) return
+            runCatching {
+                activeContext?.unregisterReceiver(activeReceiver)
+            }.onFailure { Log.w(TAG, "runtime receiver unregister failed", it) }
+            activeContext = null
+            activeReceiver = null
         }
     }
 }

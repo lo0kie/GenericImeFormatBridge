@@ -2,8 +2,8 @@ package com.lookie.genericime.schema
 
 import android.content.ContentResolver
 import android.content.Context
+import androidx.core.net.toUri
 import android.net.Uri
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.lookie.genericime.compat.KeyboardProfile
 import com.lookie.genericime.compat.TargetRuntime
@@ -16,7 +16,6 @@ import com.lookie.genericime.format.ImportManifest
 import com.lookie.genericime.format.TableDecl
 import com.lookie.genericime.format.TargetDecl
 import com.lookie.genericime.util.DigestUtil
-import io.github.libxposed.api.XposedModule
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -84,7 +83,7 @@ object SchemaImportCoordinator {
 
     fun buildState(): SchemaState? = SchemaStateStore.read()
 
-    fun consumePendingImport(module: XposedModule): Boolean = synchronized(LOCK) {
+    fun consumePendingImport(): Boolean = synchronized(LOCK) {
         var schemaId = ""
         var version = ""
         var sourceSha = ""
@@ -108,27 +107,12 @@ object SchemaImportCoordinator {
                     Log.i(TAG, "pending source=shared txt path=${sharedTxt.absolutePath}")
                     REMOTE_PENDING_TXT to sharedTxt.readBytes()
                 }
-                else -> {
-                    val remoteNames = runCatching { module.listRemoteFiles().toSet() }
-                        .onFailure { Log.w(TAG, "listRemoteFiles failed error=${it.message}") }
-                        .getOrDefault(emptySet())
-                    Log.d(TAG, "remoteFiles=${remoteNames.sorted().joinToString()}")
-                    when {
-                        remoteNames.contains(REMOTE_PENDING_ZIP) ->
-                            readRemoteOrNull(module, REMOTE_PENDING_ZIP)?.let { REMOTE_PENDING_ZIP to it }
-                        remoteNames.contains(REMOTE_PENDING_TXT) ->
-                            readRemoteOrNull(module, REMOTE_PENDING_TXT)?.let { REMOTE_PENDING_TXT to it }
-                        else ->
-                            readRemoteOrNull(module, REMOTE_PENDING_ZIP)?.let { REMOTE_PENDING_ZIP to it }
-                                ?: readRemoteOrNull(module, REMOTE_PENDING_TXT)?.let { REMOTE_PENDING_TXT to it }
-                                ?: return@synchronized false
-                    } ?: return@synchronized false
-                }
+                else -> return@synchronized false
             }
             val pendingName = selected.first
             val bytes = selected.second
             sourceSha = sha256Hex(bytes)
-            importBytesLocked(pendingName, bytes, module, 0, null)
+            importBytesLocked(pendingName, bytes, 0, null)
         } catch (t: Throwable) {
             val error = describe(t)
             writeFailedState(0, schemaId, version, sourceSha, mode, fstPair, error = error)
@@ -139,7 +123,6 @@ object SchemaImportCoordinator {
 
     fun importFromPath(
         path: String,
-        module: XposedModule,
         slot: Int = 0,
         name: String? = null,
         format: String? = null,
@@ -159,7 +142,7 @@ object SchemaImportCoordinator {
             val displayName = name ?: file.nameWithoutExtension.ifBlank { pendingName.substringBefore('.') }
             sourceSha = sha256Hex(bytes)
             Log.i(TAG, "import from path=$path name=$pendingName slot=$slot size=${bytes.size}")
-            importBytesLocked(pendingName, bytes, module, slot, displayName, format, formatVersion)
+            importBytesLocked(pendingName, bytes, slot, displayName, format, formatVersion)
         } catch (t: Throwable) {
             val error = describe(t)
             writeFailedState(slot, schemaId, version, sourceSha, mode, fstPair, error = error)
@@ -170,7 +153,6 @@ object SchemaImportCoordinator {
 
     fun importFromUri(
         uri: Uri,
-        module: XposedModule,
         context: Context,
         slot: Int = 0,
         name: String? = null,
@@ -191,7 +173,7 @@ object SchemaImportCoordinator {
             val displayName = name ?: leaf.substringBeforeLast('.', leaf)
             sourceSha = sha256Hex(bytes)
             Log.i(TAG, "import from uri=$uri name=$pendingName slot=$slot size=${bytes.size}")
-            importBytesLocked(pendingName, bytes, module, slot, displayName, format, formatVersion)
+            importBytesLocked(pendingName, bytes, slot, displayName, format, formatVersion)
         } catch (t: Throwable) {
             val error = describe(t)
             writeFailedState(slot, schemaId, version, sourceSha, mode, fstPair, error = error)
@@ -203,7 +185,6 @@ object SchemaImportCoordinator {
     private fun importBytesLocked(
         pendingName: String,
         bytes: ByteArray,
-        module: XposedModule,
         requestedSlot: Int,
         requestedName: String?,
         format: String? = null,
@@ -248,7 +229,7 @@ object SchemaImportCoordinator {
             }
             require(slot in 1..MAX_SCHEMES) { "invalid slot=$slot" }
 
-            GenericImeRuntime.prepare(module)
+            GenericImeRuntime.prepare()
 
             val tempDir = File(SchemeRegistryStore.slotDir(slot) + ".tmp")
             deleteRecursively(tempDir)
@@ -298,7 +279,7 @@ object SchemaImportCoordinator {
                         outputSize = size
                     }
                 } else {
-                    buildOwbd(module, plan).let { (sha, size) ->
+                    buildOwbd(plan).let { (sha, size) ->
                         outputSha = sha
                         outputSize = size
                     }
@@ -340,7 +321,7 @@ object SchemaImportCoordinator {
                 plan = FormatRegistry.plan(manifest, tableFiles, slotOutput, profile)
                 targets = plan.targets.map { File(it.path).name }
                 tempInputs.putAll(plan.legacyInputPaths)
-                buildOwbd(module, plan).let { (sha, size) ->
+                buildOwbd(plan).let { (sha, size) ->
                     outputSha = sha
                     outputSize = size
                 }
@@ -438,7 +419,7 @@ object SchemaImportCoordinator {
         }
     }
 
-    fun listSchemes(module: XposedModule): String = synchronized(LOCK) {
+    fun listSchemes(): String = synchronized(LOCK) {
         try {
             exportRegistry()
             val registry = SchemeRegistryStore.read()
@@ -466,11 +447,11 @@ object SchemaImportCoordinator {
         }
     }
 
-    fun switchScheme(slot: Int, module: XposedModule): Boolean = synchronized(LOCK) {
-        switchSchemeLocked(slot, module)
+    fun switchScheme(slot: Int): Boolean = synchronized(LOCK) {
+        switchSchemeLocked(slot)
     }
 
-    private fun switchSchemeLocked(slot: Int, module: XposedModule): Boolean {
+    private fun switchSchemeLocked(slot: Int): Boolean {
         var schemaId = ""
         var version = ""
         var sourceSha = ""
@@ -497,7 +478,7 @@ object SchemaImportCoordinator {
                 throw IllegalArgumentException("owbd sha256 mismatch: expected=${entry.outputSha256} actual=$sha")
             }
 
-            GenericImeRuntime.prepare(module)
+            GenericImeRuntime.prepare()
             val registry = SchemeRegistryStore.read()
             previousRegistry = registry
             previousState = SchemaStateStore.read()
@@ -536,7 +517,7 @@ object SchemaImportCoordinator {
         }
     }
 
-    fun deleteScheme(slot: Int, module: XposedModule): Boolean = synchronized(LOCK) {
+    fun deleteScheme(slot: Int): Boolean = synchronized(LOCK) {
         var schemaId = ""
         var version = ""
         var sourceSha = ""
@@ -565,7 +546,7 @@ object SchemaImportCoordinator {
             // matching the delete confirmation dialog; other imported slots stay saved.
             runCatching { SchemaStateStore.clear() }
                 .onFailure { Log.w(TAG, "deleteScheme clear state failed error=${describe(it)}") }
-            return@synchronized restoreDefaultLocked(module, clearCustom = false)
+            return@synchronized restoreDefaultLocked(clearCustom = false)
         } catch (t: Throwable) {
             val error = describe(t)
             logEvent(slot, schemaId, version, sourceSha, mode, STATUS_FAILED, "delete failed", error)
@@ -573,22 +554,22 @@ object SchemaImportCoordinator {
         }
     }
 
-    fun restoreDefault(module: XposedModule): Boolean = synchronized(LOCK) {
-        restoreDefaultLocked(module)
+    fun restoreDefault(): Boolean = synchronized(LOCK) {
+        restoreDefaultLocked()
     }
 
     /** Deactivate a custom scheme when a built-in Wubi scheme is selected, keeping saved slots. */
-    fun activateBuiltIn(module: XposedModule): Boolean = synchronized(LOCK) {
+    fun activateBuiltIn(): Boolean = synchronized(LOCK) {
         val registry = SchemeRegistryStore.read()
         if (registry.activeSlot == 0) return@synchronized true
         runCatching { SchemeRegistryStore.write(registry.copy(activeSlot = 0)) }
             .onFailure { Log.w(TAG, "activateBuiltIn write registry failed error=${describe(it)}") }
         runCatching { SchemaStateStore.clear() }
             .onFailure { Log.w(TAG, "activateBuiltIn clear state failed error=${describe(it)}") }
-        restoreDefaultLocked(module, clearCustom = false)
+        restoreDefaultLocked(clearCustom = false)
     }
 
-    private fun restoreDefaultLocked(module: XposedModule, clearCustom: Boolean = true): Boolean {
+    private fun restoreDefaultLocked(clearCustom: Boolean = true): Boolean {
         var cleared = false
         if (clearCustom) {
             try {
@@ -608,7 +589,7 @@ object SchemaImportCoordinator {
         }
         clearStaging()
 
-        runCatching { GenericImeRuntime.prepare(module) }
+        runCatching { GenericImeRuntime.prepare() }
             .onFailure { Log.w(TAG, "prepare during restoreDefault failed error=${describe(it)}") }
 
         val oemAsset = profile.defaultOemAsset
@@ -693,18 +674,6 @@ object SchemaImportCoordinator {
             .getOrNull()
     }
 
-    private fun readRemoteRequired(module: XposedModule, name: String): ByteArray {
-        val pfd = module.openRemoteFile(name)
-        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
-    }
-
-private fun readRemoteOrNull(module: XposedModule, name: String): ByteArray? {
-    return try {
-        readRemoteRequired(module, name)
-    } catch (_: Throwable) {
-        null
-    }
-}
 
     private fun currentContext(): Context? = try {
         val thread = Class.forName("android.app.ActivityThread")
@@ -718,7 +687,7 @@ private fun readRemoteOrNull(module: XposedModule, name: String): ByteArray? {
 
     private fun readProviderPending(): Pair<String, ByteArray>? {
         val context = currentContext() ?: return null
-        val uri = Uri.parse(PROVIDER_URI)
+        val uri = PROVIDER_URI.toUri()
         val bytes = try {
             val resolver: ContentResolver = context.contentResolver
             resolver.openInputStream(uri)?.use { it.readBytes() }
@@ -809,10 +778,9 @@ private fun readRemoteOrNull(module: XposedModule, name: String): ByteArray? {
     }
 
     private fun buildOwbd(
-        module: XposedModule,
         plan: FormatBuildPlan,
     ): Pair<String, Long> {
-        GenericImeRuntime.prepare(module)
+        GenericImeRuntime.prepare()
         plan.output.parentFile?.mkdirs()
         if (plan.output.exists() && !plan.output.delete()) {
             throw IOException("delete old owbd failed: ${plan.output.absolutePath}")

@@ -26,8 +26,6 @@ import com.lookie.genericime.schema.SchemeEntry
 import com.lookie.genericime.schema.SchemaImportCoordinator
 import com.lookie.genericime.schema.SchemeRegistry
 import com.lookie.genericime.schema.SchemeRegistryStore
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
@@ -47,9 +45,10 @@ internal object WubiSettingsHook {
     private const val REQUEST_OPEN_DOCUMENT = 0x47454D31 // "GEM1"
     private const val MAX_SLOTS = 3
 
-    private val installed = AtomicBoolean(false)
     private val importBusy = AtomicBoolean(false)
-    private val importExecutor = Executors.newSingleThreadExecutor { runnable ->
+    @Volatile private var importExecutor = newImportExecutor()
+
+    private fun newImportExecutor() = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "GenericImeImport").apply { isDaemon = true }
     }
     private val states = WeakHashMap<Any, UiState>()
@@ -216,32 +215,38 @@ internal object WubiSettingsHook {
         }
     }
 
-    fun install(module: XposedModule, loader: ClassLoader) {
-        if (!installed.compareAndSet(false, true)) return
+    fun install(loader: ClassLoader) {
 
         val reflection = runCatching { Reflection(loader, TargetRuntime.current.settings) }
             .onFailure { Log.e(TAG, "$FIELD: androidx.preference reflection failed key=$IMPORT_KEY", it) }
             .getOrNull() ?: return
 
-        installCreatePreferences(module, loader, reflection)
-        installOnActivityResult(module, loader, reflection)
-        installOnPreferenceTreeClick(module, loader, reflection)
-        installOnResume(module, loader, reflection)
-        installOnBindViewHolder(module, loader, reflection)
-        installInputSettingsSummary(module, loader)
+        installCreatePreferences(loader, reflection)
+        installOnActivityResult(loader, reflection)
+        installOnPreferenceTreeClick(loader, reflection)
+        installOnResume(loader, reflection)
+        installOnBindViewHolder(loader, reflection)
+        installInputSettingsSummary(loader)
+    }
+
+    fun dispose() {
+        runCatching { importExecutor.shutdownNow() }
+            .onFailure { Log.w("GenericIme", "dispose importExecutor failed", it) }
+        importBusy.set(false)
+        synchronized(states) { states.clear() }
+        pendingImportSlot = 0
+        currentFragment = null
     }
 
     /** Show the active custom scheme name in the "输入设置" Wubi row status text. */
-    private fun installInputSettingsSummary(module: XposedModule, loader: ClassLoader) {
+    private fun installInputSettingsSummary(loader: ClassLoader) {
         val target = runCatching {
             Class.forName("com.coui.appcompat.preference.COUIPreference", false, loader)
                 .getDeclaredMethod("setStatusText1", CharSequence::class.java)
         }.onFailure { Log.e(TAG, "$FIELD: COUIPreference#setStatusText1 not found", it) }
             .getOrNull() ?: return
         Log.i(TAG, "$FIELD: hook ${target.declaringClass.name}#setStatusText1 wubiStatus")
-        module.hook(target)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
+        YukiHookBridge.hook(target) { chain ->
                 val key = runCatching { callMethod(chain.thisObject, "getKey") as? String }.getOrNull()
                 val active = if (key == "key_wubi_ime") {
                     runCatching { SchemeRegistryStore.active() }.getOrNull()
@@ -260,7 +265,7 @@ internal object WubiSettingsHook {
             }
     }
 
-    private fun installCreatePreferences(module: XposedModule, loader: ClassLoader, reflection: Reflection) {
+    private fun installCreatePreferences(loader: ClassLoader, reflection: Reflection) {
         val profile = TargetRuntime.current.settings
         val fragmentClass = runCatching { Class.forName(profile.fragmentClass, false, loader) }
             .onFailure { Log.e(TAG, "$FIELD: fragment class not found key=$IMPORT_KEY", it) }
@@ -278,17 +283,15 @@ internal object WubiSettingsHook {
         }
 
         Log.i(TAG, "$FIELD: hook ${fragmentClass.name}#${target.name} key=$IMPORT_KEY")
-        module.hook(target)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
+        YukiHookBridge.hook(target) { chain ->
                 val result = chain.proceed()
-                runCatching { inject(chain.thisObject, module, reflection) }
+                runCatching { inject(chain.thisObject, reflection) }
                     .onFailure { Log.e(TAG, "$FIELD: inject failed key=$IMPORT_KEY", it) }
                 result
             }
     }
 
-    private fun installOnActivityResult(module: XposedModule, loader: ClassLoader, reflection: Reflection) {
+    private fun installOnActivityResult(loader: ClassLoader, reflection: Reflection) {
         val profile = TargetRuntime.current.settings
         val fragmentClass = runCatching { Class.forName(profile.fragmentClass, false, loader) }
             .onFailure { Log.e(TAG, "$FIELD: ${profile.fragmentClass} not found key=$IMPORT_KEY", it) }
@@ -316,16 +319,14 @@ internal object WubiSettingsHook {
         }
 
         Log.i(TAG, "$FIELD: hook ${target.declaringClass.name}#${target.name} key=$IMPORT_KEY")
-        module.hook(target)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
-                runCatching { handleActivityResult(chain.thisObject, chain.args, module, reflection) }
+        YukiHookBridge.hook(target) { chain ->
+                runCatching { handleActivityResult(chain.thisObject, chain.args, reflection) }
                     .onFailure { Log.e(TAG, "$FIELD: handleActivityResult failed key=$IMPORT_KEY", it) }
                 chain.proceed()
             }
     }
 
-    private fun installOnPreferenceTreeClick(module: XposedModule, loader: ClassLoader, reflection: Reflection) {
+    private fun installOnPreferenceTreeClick(loader: ClassLoader, reflection: Reflection) {
         val profile = TargetRuntime.current.settings
         val target = runCatching {
             Class.forName(profile.fragmentClass, false, loader)
@@ -333,14 +334,12 @@ internal object WubiSettingsHook {
         }.onFailure { Log.e(TAG, "$FIELD: onPreferenceTreeClick not found key=$IMPORT_KEY", it) }
             .getOrNull() ?: return
         Log.i(TAG, "$FIELD: hook ${target.declaringClass.name}#${target.name} builtIn=${profile.builtInSchemeKeys}")
-        module.hook(target)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
+        YukiHookBridge.hook(target) { chain ->
                 val result = chain.proceed()
                 val pref = chain.args.firstOrNull()
                 val key = if (pref != null) runCatching { callMethod(pref, "getKey") as? String }.getOrNull() else null
                 if (key in profile.builtInSchemeKeys) {
-                    val ok = runCatching { SchemaImportCoordinator.activateBuiltIn(module) }
+                    val ok = runCatching { SchemaImportCoordinator.activateBuiltIn() }
                         .onFailure { Log.e(TAG, "$FIELD: activateBuiltIn failed key=$key", it) }
                         .getOrDefault(false)
                     logUi("builtin_select", key.orEmpty(), 0, ok)
@@ -352,15 +351,13 @@ internal object WubiSettingsHook {
             }
     }
 
-    private fun installOnResume(module: XposedModule, loader: ClassLoader, reflection: Reflection) {
+    private fun installOnResume(loader: ClassLoader, reflection: Reflection) {
         val profile = TargetRuntime.current.settings
         val target = runCatching {
             Class.forName(profile.fragmentClass, false, loader).getDeclaredMethod("onResume")
         }.onFailure { Log.e(TAG, "$FIELD: onResume not found key=$IMPORT_KEY", it) }
             .getOrNull() ?: return
-        module.hook(target)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
+        YukiHookBridge.hook(target) { chain ->
                 val result = chain.proceed()
                 runCatching { syncRadioState(chain.thisObject, reflection, stateFor(chain.thisObject)) }
                     .onFailure { Log.e(TAG, "$FIELD: syncRadioState onResume failed", it) }
@@ -368,16 +365,14 @@ internal object WubiSettingsHook {
             }
     }
 
-    private fun installOnBindViewHolder(module: XposedModule, loader: ClassLoader, reflection: Reflection) {
+    private fun installOnBindViewHolder(loader: ClassLoader, reflection: Reflection) {
         val target = reflection.onBindViewHolder ?: run {
             Log.e(TAG, "$FIELD: onBindViewHolder not found key=$IMPORT_KEY")
             return
         }
-        module.hook(target)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
+        YukiHookBridge.hook(target) { chain ->
                 val result = chain.proceed()
-                runCatching { attachLongClick(chain.thisObject, chain.args.firstOrNull(), module, reflection) }
+                runCatching { attachLongClick(chain.thisObject, chain.args.firstOrNull(), reflection) }
                     .onFailure { Log.e(TAG, "$FIELD: attachLongClick failed", it) }
                 runCatching { ensureImportArrow(chain.thisObject, chain.args.firstOrNull(), reflection) }
                     .onFailure { Log.e(TAG, "$FIELD: ensureImportArrow failed", it) }
@@ -416,7 +411,9 @@ internal object WubiSettingsHook {
                 id = arrowId
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                if (drawableId != 0) setImageDrawable(resources.getDrawable(drawableId, context.theme))
+                if (drawableId != 0) {
+                    setImageDrawable(androidx.core.content.res.ResourcesCompat.getDrawable(resources, drawableId, context.theme))
+                }
             }
             container.addView(
                 arrow,
@@ -440,7 +437,6 @@ internal object WubiSettingsHook {
     private fun attachLongClick(
         preference: Any,
         holder: Any?,
-        module: XposedModule,
         reflection: Reflection,
     ) {
         if (holder == null) return
@@ -458,7 +454,7 @@ internal object WubiSettingsHook {
         view.setOnLongClickListener(
             if (!hasEntry) null else View.OnLongClickListener {
                 val fragment = currentFragment ?: return@OnLongClickListener false
-                showDeleteConfirmDialog(fragment, module, reflection, slot, stateFor(fragment))
+                showDeleteConfirmDialog(fragment, reflection, slot, stateFor(fragment))
                 true
             }
         )
@@ -519,7 +515,7 @@ internal object WubiSettingsHook {
         }
     }
 
-    private fun inject(fragment: Any, module: XposedModule, reflection: Reflection) {
+    private fun inject(fragment: Any, reflection: Reflection) {
         val profile = TargetRuntime.current.settings
         val context = runCatching { callMethod(fragment, "getContext") as? Context }.getOrNull()
         if (context == null) {
@@ -596,7 +592,7 @@ internal object WubiSettingsHook {
                 summary = describeScheme(entry),
                 markStyle = true,
             ) {
-                val ok = runCatching { SchemaImportCoordinator.switchScheme(slot, module) }
+                val ok = runCatching { SchemaImportCoordinator.switchScheme(slot) }
                     .onFailure { Log.e(TAG, "$FIELD: switchScheme failed key=$key slot=$slot", it) }
                     .getOrDefault(false)
                 logUi("switch", key, slot, ok)
@@ -735,7 +731,7 @@ internal object WubiSettingsHook {
             return
         }
         val applied = runCatching {
-            val drawable = context.resources.getDrawable(resId, context.theme)
+            val drawable = androidx.core.content.res.ResourcesCompat.getDrawable(context.resources, resId, context.theme)
             reflection.setJumpDrawable?.invoke(preference, drawable)
                 ?: reflection.setJumpInt?.invoke(preference, resId)
         }.isSuccess
@@ -822,7 +818,6 @@ internal object WubiSettingsHook {
 
     private fun showDeleteConfirmDialog(
         fragment: Any,
-        module: XposedModule,
         reflection: Reflection,
         slot: Int,
         state: UiState,
@@ -842,12 +837,12 @@ internal object WubiSettingsHook {
         val message = "将删除「${entry.name}」。若是当前方案，会恢复到内置词库。"
         Log.i(TAG, "$FIELD: delete confirm key=$key slot=$slot name=${entry.name}")
         val positive = DialogInterface.OnClickListener { _: DialogInterface, _: Int ->
-            val ok = runCatching { SchemaImportCoordinator.deleteScheme(slot, module) }
+            val ok = runCatching { SchemaImportCoordinator.deleteScheme(slot) }
                 .onFailure { Log.e(TAG, "$FIELD: deleteScheme failed key=$key slot=$slot", it) }
                 .getOrDefault(false)
             logUi("delete", key, slot, ok)
             if (ok) restartKernel(reflection)
-            runCatching { inject(fragment, module, reflection) }
+            runCatching { inject(fragment, reflection) }
                 .onFailure { Log.e(TAG, "$FIELD: refresh after delete failed key=$key slot=$slot", it) }
                 .let { }
         }
@@ -923,7 +918,6 @@ internal object WubiSettingsHook {
     private fun handleActivityResult(
         fragment: Any,
         args: List<Any?>,
-        module: XposedModule,
         reflection: Reflection,
     ) {
         if (fragment.javaClass.name != TargetRuntime.current.settings.fragmentClass) return
@@ -970,7 +964,7 @@ internal object WubiSettingsHook {
         showImportPlaceholder(fragment, parent, reflection, state, displayName)
         importExecutor.execute {
             val ok = runCatching {
-                SchemaImportCoordinator.importFromUri(uri, module, appContext, slot, displayName)
+                SchemaImportCoordinator.importFromUri(uri, appContext, slot, displayName)
             }.onFailure { Log.e(TAG, "$FIELD: importFromUri failed key=$IMPORT_KEY slot=$slot", it) }
                 .getOrDefault(false)
             Handler(Looper.getMainLooper()).post {
@@ -978,7 +972,7 @@ internal object WubiSettingsHook {
                 state.pendingImportSlot = 0
                 removeImportPlaceholder(parent, reflection)
                 logUi("import", if (slot > 0) slotKey(slot) else IMPORT_KEY, slot, ok)
-                runCatching { inject(fragment, module, reflection) }
+                runCatching { inject(fragment, reflection) }
                     .onFailure { Log.e(TAG, "$FIELD: refresh after import failed key=$IMPORT_KEY slot=$slot", it) }
                 if (ok) restartKernel(reflection)
                 importBusy.set(false)

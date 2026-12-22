@@ -1,18 +1,20 @@
 package com.lookie.genericime
 
 import android.content.Context
-import android.widget.TextView
 import android.util.Log
 import com.lookie.genericime.schema.SchemeRegistryStore
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * In the keyboard switcher ("键盘选择"), OPlus labels the Wubi subtype via
- * `com.oplus.keyboard.base.util.c#y(Context, KeyboardType)` as "86五笔".
- * When a custom Wubi scheme is active, display its name instead.
+ * `com.oplus.keyboard.base.util.c#y(Context, KeyboardType)` as "86五笔" / "98五笔" /
+ * "新世纪五笔". When a custom Wubi scheme is active, display its name instead —
+ * only for the subtype currently selected by `key_wubi_choose`, so other built-in
+ * Wubi entries keep their own names.
+ *
+ * Uses classic hooks instead of chain hooks: YukiHook's chain hooker returns the
+ * downstream `proceed()` outcome when `proceed` was called, so a return-value
+ * rewrite after `proceed()` would be discarded.
  */
 internal object KeyboardSwitcherLabelHook {
     private const val TAG = "GenericIme"
@@ -23,57 +25,53 @@ internal object KeyboardSwitcherLabelHook {
         "QWERTY_WUBI_98",
         "QWERTY_WUBI_NEW",
     )
-    private val installed = AtomicBoolean(false)
+    private fun activeChoice(context: Context?): String {
+        val chosen = context?.runCatching {
+            getSharedPreferences("com.oplus.keyboard_preferences", Context.MODE_PRIVATE)
+                .getString("key_wubi_choose", "wubi86")
+        }?.getOrNull() ?: return "wubi86"
+        return when (chosen) {
+            "wubi98" -> "wubi98"
+            "wubi06" -> "wubi06"
+            else -> "wubi86"
+        }
+    }
 
-    fun install(module: XposedModule, loader: ClassLoader) {
-        if (!installed.compareAndSet(false, true)) return
+    private fun expectedTypes(choice: String): Set<String> = when (choice) {
+        "wubi98" -> setOf("QWERTY_WUBI_98")
+        "wubi06" -> setOf("QWERTY_WUBI_NEW")
+        else -> setOf("QWERTY_WUBI", "QWERTY_WUBI_86")
+    }
+
+    fun install(loader: ClassLoader) {
         val keyboardTypeClass = Class.forName("com.oplus.keyboard.base.enums.KeyboardType", false, loader)
         val labelMethod: Method = runCatching {
             Class.forName("com.oplus.keyboard.base.util.c", false, loader)
                 .getDeclaredMethod("y", Context::class.java, keyboardTypeClass)
         }.onFailure { Log.e(TAG, "$FIELD: toKeyboardName not found", it) }.getOrNull() ?: return
 
-        module.hook(labelMethod)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
-                val original = chain.proceed() as? String
-                val type = chain.args.getOrNull(1)
-                val typeName = type?.javaClass?.name?.substringAfterLast('.').orEmpty()
-                val isWubi = typeName in WUBI_TYPES
-                val active = if (isWubi) {
+        YukiHookBridge.classicHook(labelMethod) {
+            after {
+                val typeName = (args.getOrNull(1) as? Enum<*>)?.name.orEmpty()
+                if (typeName !in WUBI_TYPES) return@after
+                val choice = activeChoice(args.getOrNull(0) as? Context)
+                val isActiveSubtype = typeName in expectedTypes(choice)
+                val active = if (isActiveSubtype) {
                     runCatching { SchemeRegistryStore.active() }.getOrNull()
                 } else {
                     null
                 }
-                if (isWubi) {
-                    Log.i(TAG, "$FIELD: toKeyboardName type=$typeName original='$original' active=${active?.name}")
-                }
+                Log.i(
+                    TAG,
+                    "$FIELD: toKeyboardName type=$typeName choice=$choice original='$result' active=${active?.name}",
+                )
                 if (active != null && active.name.isNotBlank()) {
-                    Log.i(TAG, "$FIELD: '$original' -> '${active.name}' slot=${active.slot}")
-                    active.name
-                } else {
-                    original
+                    result = active.name
                 }
             }
-        val setTextMethod = TextView::class.java.getMethod("setText", CharSequence::class.java)
-        module.hook(setTextMethod)
-            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
-                val text = chain.args.firstOrNull() as? CharSequence
-                if (text != null && text.toString() == "86五笔") {
-                    val active = runCatching { SchemeRegistryStore.active() }.getOrNull()
-                    if (active != null && active.name.isNotBlank()) {
-                        val args = chain.args.toTypedArray()
-                        args[0] = active.name
-                        Log.i(TAG, "$FIELD: TextView '86五笔' -> '${active.name}' slot=${active.slot}")
-                        chain.proceed(args)
-                    } else {
-                        chain.proceed()
-                    }
-                } else {
-                    chain.proceed()
-                }
-            }
+        }
         Log.i(TAG, "$FIELD: installed")
     }
+
+    fun dispose() = Unit
 }

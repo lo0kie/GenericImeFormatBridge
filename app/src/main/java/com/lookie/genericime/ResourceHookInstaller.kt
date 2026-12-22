@@ -4,26 +4,20 @@ import android.content.Context
 import android.util.Log
 import com.lookie.genericime.compat.TargetRuntime
 import com.lookie.genericime.core.GenericImeRuntime
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
 import java.io.File
 import java.lang.reflect.Method
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.Continuation
 
 internal object ResourceHookInstaller {
     private const val TAG = "GenericIme"
-    private val installed = AtomicBoolean(false)
+    fun install(loader: ClassLoader) {
 
-    fun install(module: XposedModule, loader: ClassLoader) {
-        if (!installed.compareAndSet(false, true)) return
-
-        hookResourceRefresh(module, loader)
-        hookKernelRestarts(module, loader)
-        hookVocabularyFiles(module, loader)
+        hookResourceRefresh(loader)
+        hookKernelRestarts(loader)
+        hookVocabularyFiles(loader)
     }
 
-    private fun hookResourceRefresh(module: XposedModule, loader: ClassLoader) {
+    private fun hookResourceRefresh(loader: ClassLoader) {
         val hook = TargetRuntime.current.resources
         val clazz = hook.resourceUtilClasses.firstNotNullOfOrNull { findClass(it, loader) } ?: return
         val methods = declaredMethods(clazz).filter { method ->
@@ -36,7 +30,7 @@ internal object ResourceHookInstaller {
         for (method in methods) {
             val label = "${clazz.name}#${method.name}(${method.parameterTypes.joinToString { it.simpleName }})"
             Log.i(TAG, "found $label")
-            hook(module, method, label) { chain ->
+            hook(method, label) { chain ->
                 val result = chain.proceed()
                 stage("resource refresh after")
                 result
@@ -66,7 +60,7 @@ internal object ResourceHookInstaller {
         return hasContext && hasBoolean && hasContinuation
     }
 
-    private fun hookKernelRestarts(module: XposedModule, loader: ClassLoader) {
+    private fun hookKernelRestarts(loader: ClassLoader) {
         val hook = TargetRuntime.current.resources
         val clazz = findClass(hook.kernelClass, loader) ?: return
         val methods = declaredMethods(clazz)
@@ -79,7 +73,7 @@ internal object ResourceHookInstaller {
             for (method in targets) {
                 val label = "${hook.kernelClass}#$name"
                 Log.i(TAG, "found $label")
-                hook(module, method, label) { chain ->
+                hook(method, label) { chain ->
                     Log.i(TAG, "$name before")
                     stage("$name before")
                     val result = chain.proceed()
@@ -91,7 +85,7 @@ internal object ResourceHookInstaller {
         }
     }
 
-    private fun hookVocabularyFiles(module: XposedModule, loader: ClassLoader) {
+    private fun hookVocabularyFiles(loader: ClassLoader) {
         val hook = TargetRuntime.current.resources
         val clazz = findClass(hook.vocabularyClass, loader) ?: return
         val methods = declaredMethods(clazz)
@@ -107,7 +101,7 @@ internal object ResourceHookInstaller {
             for (method in restore) {
                 val label = "${hook.vocabularyClass}#${hook.vocabularyRestoreMethod}(File,File)"
                 Log.i(TAG, "found $label")
-                hook(module, method, label) { chain ->
+                hook(method, label) { chain ->
                     val args = safeArgs(chain)
                     logFiles("I before", args)
                     val result = chain.proceed()
@@ -129,7 +123,7 @@ internal object ResourceHookInstaller {
             for (method in delete) {
                 val label = "${hook.vocabularyClass}#${hook.vocabularyDeleteMethod}(String)"
                 Log.i(TAG, "found $label")
-                hook(module, method, label) { chain ->
+                hook(method, label) { chain ->
                     val args = safeArgs(chain)
                     logFiles("K before", args)
                     val result = chain.proceed()
@@ -142,15 +136,12 @@ internal object ResourceHookInstaller {
     }
 
     private fun hook(
-        module: XposedModule,
         method: Method,
         label: String,
-        body: (XposedInterface.Chain) -> Any?,
+        body: (YukiChain) -> Any?,
     ) {
         runCatching {
-            module.hook(method)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain -> body(chain) }
+            YukiHookBridge.hook(method) { chain -> body(chain) }
         }.onFailure {
             Log.i(TAG, "hook install failed for $label: ${describe(it)}")
         }
@@ -169,7 +160,7 @@ internal object ResourceHookInstaller {
         return runCatching { clazz.declaredMethods }.getOrDefault(emptyArray())
     }
 
-    private fun safeArgs(chain: XposedInterface.Chain): List<Any?> {
+    private fun safeArgs(chain: YukiChain): List<Any?> {
         return runCatching { chain.args }.getOrDefault(emptyList())
     }
 

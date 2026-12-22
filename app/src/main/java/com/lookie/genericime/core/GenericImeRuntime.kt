@@ -1,13 +1,13 @@
 package com.lookie.genericime.core
 
 import android.util.Log
+import com.lookie.genericime.YukiHookBridge
 import com.lookie.genericime.compat.TargetRuntime
 import com.lookie.genericime.format.FormatRegistry
 import com.lookie.genericime.schema.SchemaImportCoordinator
 import com.lookie.genericime.schema.SchemaState
 import com.lookie.genericime.schema.SchemaStateStore
 import com.lookie.genericime.util.DigestUtil
-import io.github.libxposed.api.XposedModule
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -32,7 +32,7 @@ object GenericImeRuntime {
     private val prepared = AtomicBoolean(false)
     private val runtimeLock = Any()
 
-    fun prepare(module: XposedModule) {
+    fun prepare() {
         if (!prepared.compareAndSet(false, true)) return
         synchronized(runtimeLock) {
             val state = readState()
@@ -47,10 +47,11 @@ object GenericImeRuntime {
                 }
             }
             val lib = File(LOCAL_LIB)
-            val nativeUpdated = writeNativeAssetIfChanged(module, lib)
+            val nativeUpdated = writeNativeAssetIfChanged(lib)
             lib.setExecutable(true)
             lib.setWritable(false)
             NativeBridge.ensureLoaded(lib.absolutePath)
+            NativeBridge.verifyConfiguredAbi()
             val defaultSource = when {
                 profile.defaultAsset != null -> "asset"
                 OEM_ASSET.isNotBlank() -> "oem"
@@ -66,9 +67,9 @@ object GenericImeRuntime {
         }
     }
 
-    fun consumePending(module: XposedModule): Boolean {
+    fun consumePending(): Boolean {
         synchronized(runtimeLock) {
-            val consumed = runCatching { SchemaImportCoordinator.consumePendingImport(module) }
+            val consumed = runCatching { SchemaImportCoordinator.consumePendingImport() }
                 .onFailure { Log.e(TAG, "consumePending failed", it) }
                 .getOrDefault(false)
             val state = readState()
@@ -360,8 +361,8 @@ object GenericImeRuntime {
             state.status.equals(SchemaStateStore.STATUS_STAGED, ignoreCase = true)
     }
 
-    private fun writeNativeAssetIfChanged(module: XposedModule, out: File): Boolean {
-        val apk = module.moduleApplicationInfo.sourceDir
+    private fun writeNativeAssetIfChanged(out: File): Boolean {
+        val apk = YukiHookBridge.moduleApkPath ?: error("module APK path unavailable")
         ZipFile(apk).use { zip ->
             val e = zip.getEntry(LIB_ASSET) ?: error("missing APK entry $LIB_ASSET")
             if (out.isFile && e.size > 0L && out.length() == e.size) return false

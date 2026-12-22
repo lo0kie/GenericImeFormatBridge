@@ -5,9 +5,9 @@ This module follows the LSPosed module repository conventions used by OFont:
 - Product name: `Generic IME Format Bridge` (Gradle root project `GenericIme-lsposed`)
 - Package name / applicationId: `io.github.lo0kie.genericime`
 - Namespace: `com.lookie.genericime`
-- Module entry: `com.lookie.genericime.GenericImeModule` declared in `META-INF/xposed/java_init.list`
-- Module metadata: `META-INF/xposed/module.prop` with `minApiVersion=101`, `targetApiVersion=102`, `staticScope=true`
-- Scope: `com.oplus.keyboard` declared in `META-INF/xposed/scope.list`
+- Module entry: `com.lookie.genericime.GenericImeHookEntry` (YukiHook 1.5.2, `@YukiHookLibXposedEntry(targetApiVersion=102, scope=["com.oplus.keyboard"], staticScope=true, hotReload=AUTO)`); KSP generates `com.lookie.genericime.GenericImeHookEntry_YukiHookXposedInit` and `META-INF/xposed/java_init.list`
+- Module metadata: KSP-generated `META-INF/xposed/module.prop` with `minApiVersion=101`, `targetApiVersion=102`, `staticScope=true`, `autoHotReload=true`
+- Scope: `com.oplus.keyboard` declared in KSP-generated `META-INF/xposed/scope.list`
 - Native asset/lib: `assets/genericime_native.so` / `libgenericime_native.so`; JNI prefix `Java_com_lookie_genericime_core_NativeBridge_`; CMake project `genericime`
 - Log tags: `GenericIme`, `GenericImeNative`; native debug property `persist.genericime.native.debug`
 - Repository metadata: `README.md`, `LICENSE`, `docs/architecture.md`, `docs/format-spec.md`, `docs/broadcast-api.md`, `docs/build-and-release.md`, `.github/workflows/release.yml`

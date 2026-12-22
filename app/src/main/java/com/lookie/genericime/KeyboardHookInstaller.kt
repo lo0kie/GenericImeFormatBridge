@@ -5,17 +5,9 @@ import com.lookie.genericime.core.GenericLog
 import com.lookie.genericime.core.GenericImeRuntime
 import com.lookie.genericime.core.ZWildcardController
 import com.lookie.genericime.schema.KeyboardImportReceiver
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import java.util.concurrent.atomic.AtomicBoolean
-
 internal object KeyboardHookInstaller {
-    private val installed = AtomicBoolean(false)
-
-    fun install(module: XposedModule, loader: ClassLoader) {
-        if (!installed.compareAndSet(false, true)) return
-
-        runCatching { KeyboardImportReceiver.register(module) }
+    fun install(loader: ClassLoader) {
+        runCatching { KeyboardImportReceiver.register() }
             .onFailure { GenericLog.e("register runtime receiver failed", it) }
 
         val hook = TargetRuntime.current.engine
@@ -33,9 +25,7 @@ internal object KeyboardHookInstaller {
         for (method in startUps) {
             val overload = method.parameterTypes.size
             GenericLog.i("found ${hook.engineClass}#${hook.startUpMethod}(${method.parameterTypes.joinToString { it.simpleName }})")
-            module.hook(method)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
+            YukiHookBridge.hook(method) { chain ->
                     val curInputType = if (overload > hook.startUpMinArgs) {
                         runCatching {
                             chain.args.getOrNull(hook.inputTypeArgIndex)?.toString()
@@ -44,9 +34,9 @@ internal object KeyboardHookInstaller {
                         null
                     }
                     val before = runCatching {
-                        runCatching { KeyboardImportReceiver.register(module) }
+                        runCatching { KeyboardImportReceiver.register() }
                             .onFailure { GenericLog.e("register runtime receiver failed", it) }
-                        val consumed = GenericImeRuntime.consumePending(module)
+                        val consumed = GenericImeRuntime.consumePending()
                         val staged = GenericImeRuntime.stageIfPresent()
                         "consumePending=$consumed stage=$staged"
                     }.onFailure {
@@ -57,7 +47,7 @@ internal object KeyboardHookInstaller {
                     val result = chain.proceed()
 
                     val after = runCatching {
-                        GenericImeRuntime.prepare(module)
+                        GenericImeRuntime.prepare()
                         val built = GenericImeRuntime.buildIfNeeded()
                         val staged = GenericImeRuntime.stageIfPresent()
                         val zWildcard = ZWildcardController.applyStored()
@@ -67,8 +57,12 @@ internal object KeyboardHookInstaller {
                     }.getOrDefault("build=ERROR stage=ERROR")
                     GenericLog.i("after startUp overload=$overload curInputType=$curInputType $after")
                     result
-                }
+            }
         }
         GenericLog.i("hook installed count=${startUps.size}")
+    }
+
+    fun dispose() {
+        KeyboardImportReceiver.unregister()
     }
 }
