@@ -247,7 +247,12 @@ internal object KeyboardProfiles {
 
         val fallback = if (canLoad(loader, LEGACY.resources.resourceUtilClasses.firstOrNull() ?: "") &&
             !canLoad(loader, CURRENT.settings.fragmentClass)) LEGACY else CURRENT
-        Log.i(TAG, "target profile fallback=${fallback.id} reason=version-unknown")
+        Log.w(
+            TAG,
+            "target profile fallback=${fallback.id} reason=version-unknown " +
+                "name=$versionName code=$versionCode " +
+                "ACTION: verify hooks and NativeAbiProfile, add new KeyboardProfile if changed",
+        )
         return fallback
     }
 

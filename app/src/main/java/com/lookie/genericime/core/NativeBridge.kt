@@ -108,4 +108,18 @@ object NativeBridge {
     )
 
     external fun setZWildcardEnabled(enabled: Boolean): Boolean
+
+    /** Read-only ABI byte-pattern check; returns 0=unconfigured, 1=deferred, 2=ok, 3=mismatch. */
+    external fun verifyAbi(): Int
+
+    fun verifyConfiguredAbi() {
+        ensureLoaded()
+        applyPendingAbi()
+        when (verifyAbi()) {
+            0 -> GenericLog.e("ABI verify failed: native ABI not configured")
+            1 -> GenericLog.i("ABI verify deferred: okim library not mapped yet")
+            2 -> GenericLog.i("ABI verify ok")
+            else -> GenericLog.e("ABI verify FAILED: Z wildcard bytes mismatch, update NativeAbiProfile")
+        }
+    }
 }

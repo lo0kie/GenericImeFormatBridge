@@ -600,3 +600,31 @@ Java_com_lookie_genericime_core_NativeBridge_build(
     env->DeleteLocalRef(stringClass);
     return rc;
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_lookie_genericime_core_NativeBridge_verifyAbi(
+        JNIEnv *,
+        jclass) {
+    // 0: unconfigured, 1: okim library not mapped yet, 2: ok, 3: mismatch
+    if (!gAbi.configured) {
+        LOGE("verify ABI: native ABI not configured");
+        return 0;
+    }
+    const uintptr_t base = loaded_base(gAbi.okimLibrary.c_str());
+    if (!base) {
+        LOGI("verify ABI: %s not mapped yet", gAbi.okimLibrary.c_str());
+        return 1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        const uint8_t *addr = reinterpret_cast<const uint8_t *>(base + gAbi.zOffsets[i]);
+        const uint8_t *on = gAbi.zEnabled + i * 4;
+        const uint8_t *off = gAbi.zDisabled + i * 4;
+        if (memcmp(addr, on, 4) != 0 && memcmp(addr, off, 4) != 0) {
+            LOGE("verify ABI: unexpected Z wildcard bytes at +0x%lx: %02x %02x %02x %02x",
+                 (unsigned long)gAbi.zOffsets[i], addr[0], addr[1], addr[2], addr[3]);
+            return 3;
+        }
+    }
+    LOGI("verify ABI: ok base=%p okim=%s", (void *)base, gAbi.okimLibrary.c_str());
+    return 2;
+}
