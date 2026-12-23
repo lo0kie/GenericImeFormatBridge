@@ -12,8 +12,9 @@ import java.io.File
  *
  * When enabled, this hook re-orders short-code (1..4 letter) candidates according to
  * the active schema's canonical TSV line order; unlisted host candidates stay after.
- * The SPACE/RETURN default commit is rewritten to the first visible candidate so the
- * committed word always matches the re-ordered list shown to the user.
+ * The SPACE default commit is rewritten to the first visible candidate so the committed
+ * word always matches the re-ordered list shown to the user; RETURN (确定) keeps the
+ * host's raw-composition commit.
  */
 internal object ShortCodePriorityHook {
     private const val FIELD = "shortCodePriority"
@@ -233,13 +234,19 @@ internal object ShortCodePriorityHook {
 
     /**
      * The host native engine keeps its own candidate order and index-based selection.
-     * The SPACE/RETURN default-commit path (`KernelInputProcessor.processCommitKeyOnly$2`)
+     * The SPACE default-commit path (`KernelInputProcessor.processCommitKeyOnly$2`)
      * stores `Engine.getCommit()` into `KernelInputProcessor.commitText` BEFORE our re-order
      * of the visible candidate list. Rewrite that commit text to the first visible
      * (re-ordered) candidate when it differs, so SPACE commits what the user actually sees.
+     * RETURN (确定) is not re-ordered: the host's built-in behaviour is to commit the raw
+     * composition, so the rewrite is gated on the processor's x11KeyCode being the SPACE
+     * key code (the same comparison the host does in processCommitKeyOnly$2).
      *
      * `KernelInputProcessor.setCommitText(String)` is only called from the commit-key coroutine
-     * (`processCommitKeyOnly$2`), so the rewrite is scoped to SPACE/RETURN default commits.
+     * (`processCommitKeyOnly$2`), so the rewrite is scoped to the default commit keys.
+     * After a fifth-key top-screen the engine still carries the previous candidate in
+     * `Kernel.getCommitText()` while the composition is only the leftover 5th letter;
+     * on RETURN the raw `composingBeforeProcess` is therefore restored explicitly.
      *
      * A fifth key on a 4-letter code (五码顶屏) auto-commits through the normal key-processing
      * path (`processAndGetLocalCandidates`), which assigns `this.commitText` directly without
@@ -261,6 +268,7 @@ internal object ShortCodePriorityHook {
         getCandidatesLiveData: java.lang.reflect.Method?,
         liveDataGetValue: java.lang.reflect.Method?,
     ) {
+        val kernelClass = kernelInstance.javaClass
         val processorClass = runCatching {
             Class.forName("com.oplus.keyboard.kernel.KernelInput\$KernelInputProcessor", false, loader)
         }.getOrNull()
@@ -293,6 +301,28 @@ internal object ShortCodePriorityHook {
             value?.toString()
         }.getOrNull()
 
+        // Host semantics differ by commit key: SPACE commits the first candidate, RETURN (确定)
+        // commits the raw composition. The host itself compares the processor's x11KeyCode
+        // with KernelInput.getSpaceKeyCode() in processCommitKeyOnly$2; mirror that predicate
+        // so the re-order rewrite only applies to SPACE and RETURN keeps its original text.
+        val getX11KeyCode = runCatching { resolvedProcessor.getMethod("getX11KeyCode") }.getOrNull()
+        val x11KeyCodeField = if (getX11KeyCode == null) {
+            runCatching { resolvedProcessor.getDeclaredField("x11KeyCode").apply { isAccessible = true } }.getOrNull()
+        } else null
+        fun x11KeyCode(target: Any?): Int? = runCatching {
+            if (target == null) return@runCatching null
+            val value = if (getX11KeyCode != null) getX11KeyCode.invoke(target) else x11KeyCodeField?.get(target)
+            (value as? Number)?.toInt()
+        }.getOrNull()
+        val keyName2KeyCode = runCatching {
+            kernelClass.getMethod("keyName2Keycode", String::class.java)
+        }.getOrNull()
+        fun keyCodeOf(name: String): Int? = runCatching {
+            (keyName2KeyCode?.invoke(kernelInstance, name) as? Number)?.toInt()
+        }.getOrNull()
+        val spaceKeyCode = keyCodeOf("space")
+        val returnKeyCode = keyCodeOf("Return")
+
         fun visibleFirst(): String? = runCatching {
             val getLive = getCandidatesLiveData ?: return@runCatching null
             val getValue = liveDataGetValue ?: return@runCatching null
@@ -311,7 +341,20 @@ internal object ShortCodePriorityHook {
                 before {
                     val original = args.getOrNull(0) as? String ?: return@before
                     if (original.isEmpty()) return@before
-                    val key = composingBefore(instance)?.lowercase() ?: return@before
+                    val x11 = x11KeyCode(instance)
+                    val composing = composingBefore(instance)
+                    if (returnKeyCode != null && x11 == returnKeyCode) {
+                        // RETURN (确定) must commit the raw composition. After a fifth-key
+                        // top-screen the engine's commit text is still the previous candidate
+                        // (e.g. 周杰伦) while the composition is the leftover letter (e.g. m).
+                        if (!composing.isNullOrEmpty() && composing != original) {
+                            GenericLog.i("$FIELD: returnRawRewrite commit [$original] -> [$composing]")
+                            args[0] = composing
+                        }
+                        return@before
+                    }
+                    if (spaceKeyCode == null || x11 != spaceKeyCode) return@before
+                    val key = composing?.lowercase() ?: return@before
                     val order = ranks[key] ?: return@before
                     if (order.size < 2) return@before
                     val remembered = lastVisibleFirst[key]
@@ -336,6 +379,7 @@ internal object ShortCodePriorityHook {
                 after {
                     val current = result as? String ?: return@after
                     if (current.isEmpty() || !isEnabled()) return@after
+                    if (returnKeyCode != null && x11KeyCode(instance) == returnKeyCode) return@after
                     val key = composingBefore(instance)?.lowercase() ?: return@after
                     val order = ranks[key] ?: return@after
                     if (order.size < 2) return@after
@@ -360,7 +404,8 @@ internal object ShortCodePriorityHook {
         }
         GenericLog.i(
             "$FIELD: commit hooks setCommitText=${setCommitText != null} getCommitText=${getCommitText != null} " +
-                "composingBefore=${getComposingBefore != null || composingBeforeField != null}",
+                "composingBefore=${getComposingBefore != null || composingBeforeField != null} " +
+                "keyCodes space=$spaceKeyCode return=$returnKeyCode x11=${getX11KeyCode != null || x11KeyCodeField != null}",
         )
     }
 
