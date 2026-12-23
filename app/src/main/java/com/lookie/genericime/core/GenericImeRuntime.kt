@@ -32,6 +32,31 @@ object GenericImeRuntime {
     private val prepared = AtomicBoolean(false)
     private val runtimeLock = Any()
 
+    // Every startUp hook currently asks for the same validation 3+ times and the
+    // same target digest twice. A validation is a full-file SHA-256+CRC pass, so
+    // memoize it on (path,size,lastModified) — a changed file always misses.
+    private data class ValidationKey(val path: String, val size: Long, val modified: Long)
+    private data class ValidationValue(val key: ValidationKey, val valid: Boolean, val sha: String)
+    @Volatile private var lastValidation: ValidationValue? = null
+    private val digestCache = HashMap<ValidationKey, String>()
+
+    private fun validateCached(file: File): Pair<Boolean, String> {
+        val key = ValidationKey(file.absolutePath, file.length(), file.lastModified())
+        val hit = lastValidation
+        if (hit != null && hit.key == key) return hit.valid to hit.sha
+        val result = FormatRegistry.validateAndSha256(profile.outputFormat, file)
+        lastValidation = ValidationValue(key, result.first, result.second)
+        return result
+    }
+
+    private fun sha256Cached(file: File): String = synchronized(digestCache) {
+        val key = ValidationKey(file.absolutePath, file.length(), file.lastModified())
+        digestCache[key] ?: DigestUtil.sha256Hex(file).also {
+            if (digestCache.size > 16) digestCache.clear()
+            digestCache[key] = it
+        }
+    }
+
     fun prepare() {
         if (!prepared.compareAndSet(false, true)) return
         synchronized(runtimeLock) {
@@ -92,7 +117,7 @@ object GenericImeRuntime {
             val (valid, sha) = if (prevalidated && !precomputedSha.isNullOrBlank()) {
                 true to precomputedSha
             } else {
-                val (ok, digest) = FormatRegistry.validateAndSha256(profile.outputFormat, staged)
+                val (ok, digest) = validateCached(staged)
                 (size >= 16 && ok) to digest
             }
             if (!valid || size < 16) {
@@ -104,7 +129,7 @@ object GenericImeRuntime {
             var allOk = true
             for (target in targets) {
                 val ok = if (target.isFile && target.length() == size &&
-                    DigestUtil.sha256Hex(target).equals(sha, ignoreCase = true)
+                    sha256Cached(target).equals(sha, ignoreCase = true)
                 ) {
                     true
                 } else {
@@ -147,7 +172,7 @@ object GenericImeRuntime {
                     Log.i(TAG, "build skipped reason=NO_STATE_NO_STAGING status=NONE")
                     return false
                 }
-                val (valid, sha) = FormatRegistry.validateAndSha256(profile.outputFormat, stage)
+                val (valid, sha) = validateCached(stage)
                 if (stage.length() >= 16 && valid) {
                     Log.i(TAG, "reuse staged dictionary size=${stage.length()} sha256=$sha status=REUSE state=NONE")
                     return true
@@ -162,7 +187,7 @@ object GenericImeRuntime {
             val isPrebuilt = state.mode.equals("prebuilt", ignoreCase = true)
             val stageSize = if (stage.isFile) stage.length() else 0L
             val (stageOwbdValid, stageSha) = if (stage.isFile && stageSize >= 16) {
-                FormatRegistry.validateAndSha256(profile.outputFormat, stage)
+                validateCached(stage)
             } else {
                 false to ""
             }
@@ -202,14 +227,14 @@ object GenericImeRuntime {
         val stage = File(STAGING)
         val declared = state.outputPath.takeIf { it.isNotBlank() }?.let { resolveTarget(it) }
         if (!stage.exists() && declared != null && declared.exists()) {
-            if (declared.length() < 16 || !FormatRegistry.isValidFile(profile.outputFormat, declared)) {
+            if (declared.length() < 16 || !validateCached(declared).first) {
                 Log.e(TAG, "prebuilt output invalid size=${declared.length()} target=${declared.path} status=PREBUILT_FAIL state=$status")
                 return false
             }
             DigestUtil.copyAtomic(declared, stage, backup = false)
         }
         val size = if (stage.isFile) stage.length() else 0L
-        val (stageValid, sha) = FormatRegistry.validateAndSha256(profile.outputFormat, stage)
+        val (stageValid, sha) = validateCached(stage)
         val expectedSha = state.outputSha256.takeIf { it.isNotBlank() }
         val shaMatches = expectedSha == null || sha.equals(expectedSha, ignoreCase = true)
         val sizeMatches = state.outputSize <= 0L || size == state.outputSize
@@ -235,7 +260,7 @@ object GenericImeRuntime {
         val builder = FormatRegistry.builder(plan.builderAdapter)
         val rc = builder.build(plan.inputs, plan.output, plan.resources)
         val size = if (plan.output.isFile) plan.output.length() else 0L
-        val (valid, sha) = FormatRegistry.validateAndSha256(profile.outputFormat, plan.output)
+        val (valid, sha) = validateCached(plan.output)
         val resources = plan.resources.joinToString("/")
         if (rc != 0 || size < 16 || !valid) {
             Log.e(
@@ -259,7 +284,7 @@ object GenericImeRuntime {
         if (!stage.exists()) return
         val isPrebuilt = state?.mode?.equals("prebuilt", ignoreCase = true) == true
         val expectedSha = state?.outputSha256?.takeIf { it.isNotBlank() }
-        val (valid, actual) = FormatRegistry.validateAndSha256(profile.outputFormat, stage)
+        val (valid, actual) = validateCached(stage)
         if (isPrebuilt && expectedSha != null && actual.equals(expectedSha, ignoreCase = true) &&
             stage.length() >= 16 && valid
         ) {
@@ -284,7 +309,7 @@ object GenericImeRuntime {
                     FormatRegistry.planFromState(state, profile, File(STAGING)).inputs.firstOrNull()
                 }.getOrNull()
                 if (primary != null && primary.isFile) {
-                    val tableSha = DigestUtil.sha256Hex(primary)
+                    val tableSha = sha256Cached(primary)
                     if (tableSha.isNotBlank() && !tableSha.equals(inputSha, ignoreCase = true)) return false
                 }
             }
