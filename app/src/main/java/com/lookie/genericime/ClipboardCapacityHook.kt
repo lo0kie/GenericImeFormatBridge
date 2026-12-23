@@ -90,11 +90,16 @@ internal object ClipboardCapacityHook {
         GenericLog.i("$FIELD: installed")
     }
 
+    private val currentApplicationMethod: Method? by lazy {
+        runCatching {
+            Class.forName("android.app.ActivityThread")
+                .getDeclaredMethod("currentApplication")
+                .apply { isAccessible = true }
+        }.getOrNull()
+    }
+
     private fun currentContext(): Context? = runCatching {
-        val thread = Class.forName("android.app.ActivityThread")
-        val method = thread.getDeclaredMethod("currentApplication")
-        method.isAccessible = true
-        method.invoke(null) as? Context
+        currentApplicationMethod?.invoke(null) as? Context
     }.getOrNull()
 
     private fun call(target: Any, name: String, vararg args: Any?): Any? {
