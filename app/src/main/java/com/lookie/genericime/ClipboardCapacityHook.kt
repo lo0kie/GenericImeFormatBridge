@@ -68,6 +68,16 @@ internal object ClipboardCapacityHook {
         YukiHookBridge.classicHook(setTextMethod) {
             before {
                 val text = args.getOrNull(0) as? CharSequence ?: return@before
+                // Hot path: TextView#setText runs for every keyboard/candidate label update.
+                // Cheap character checks reject almost everything before touching the regex.
+                val length = text.length
+                if (length < 5) return@before
+                if (text[0] < '0' || text[0] > '9') return@before
+                if (text[length - 4] != '/' || text[length - 3] != '5' ||
+                    text[length - 2] != '0' || text[length - 1] != '0'
+                ) {
+                    return@before
+                }
                 val matcher = COUNT_PATTERN.matcher(text)
                 if (!matcher.matches()) return@before
                 val view = instance as? TextView ?: return@before
