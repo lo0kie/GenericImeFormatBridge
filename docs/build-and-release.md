@@ -1,6 +1,6 @@
 # Build and release
 
-Product: `Generic IME Format Bridge` (Gradle root project `GenericIme-lsposed`).
+Product: `Generic IME Format Bridge` (Gradle root project `GenericImeFormatBridge`).
 
 ## Local build
 

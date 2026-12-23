@@ -4,7 +4,7 @@ This document holds the developer-facing architecture notes moved out of `README
 
 ## Module identity and generic formats
 
-Product: `Generic IME Format Bridge`; Gradle root project: `GenericIme-lsposed`.
+Product: `Generic IME Format Bridge`; Gradle root project: `GenericImeFormatBridge`.
 
 - Kotlin namespace/package: `com.lookie.genericime`; module applicationId: `io.github.lo0kie.genericime`; module entry: `com.lookie.genericime.GenericImeModule`; LSPosed scope: `com.oplus.keyboard`.
 - Native target/asset/lib: `genericime_native` / `assets/genericime_native.so` / `libgenericime_native.so`; CMake project: `genericime`; JNI symbol prefix `Java_com_lookie_genericime_core_NativeBridge_`.

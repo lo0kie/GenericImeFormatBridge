@@ -6,6 +6,6 @@ plugins {
 
 tasks.register("gate") {
     group = "verification"
-    description = "Run tests and assemble the LSPosed module"
+    description = "Run tests and assemble the Generic IME Format Bridge module"
     dependsOn(":app:testDebugUnitTest", ":app:lintDebug", ":app:assembleDebug")
 }

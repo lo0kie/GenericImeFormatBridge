@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "GenericIme-lsposed"
+rootProject.name = "GenericImeFormatBridge"
 include(":app")

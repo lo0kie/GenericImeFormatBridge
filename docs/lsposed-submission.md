@@ -2,7 +2,7 @@
 
 This module follows the LSPosed module repository conventions used by OFont:
 
-- Product name: `Generic IME Format Bridge` (Gradle root project `GenericIme-lsposed`)
+- Product name: `Generic IME Format Bridge` (Gradle root project `GenericImeFormatBridge`)
 - Package name / applicationId: `io.github.lo0kie.genericime`
 - Namespace: `com.lookie.genericime`
 - Module entry: `com.lookie.genericime.GenericImeHookEntry` (YukiHook 1.5.2, `@YukiHookLibXposedEntry(targetApiVersion=102, scope=["com.oplus.keyboard"], staticScope=true, hotReload=AUTO)`); KSP generates `com.lookie.genericime.GenericImeHookEntry_YukiHookXposedInit` and `META-INF/xposed/java_init.list`
