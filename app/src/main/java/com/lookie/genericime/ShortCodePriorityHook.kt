@@ -17,26 +17,42 @@ import java.io.File
  */
 internal object ShortCodePriorityHook {
     private const val FIELD = "shortCodePriority"
+    private const val SMALL_SCAN_LIMIT = 128
+    private val ACTIVE_SLOT = Regex("\"activeSlot\"\\s*:\\s*(\\d+)")
 
     @Volatile
     private var ranks: Map<String, List<String>> = emptyMap()
+
+    /**
+     * In-memory mirror of the settings switch. Candidate hooks fire several times per key
+     * press, so the hot path must not read the state file or log once per call. Refreshed
+     * at install/reload and updated by [setEnabled].
+     */
+    @Volatile
+    private var enabledCache: Boolean? = null
 
     /** First visible candidate per code, recorded when a re-ordered list is published to the UI. */
     private val lastVisibleFirst = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private val stateFile: File get() = File("${TargetRuntime.current.shortCodePriorityStateFile}")
 
-    fun isEnabled(): Boolean = runCatching {
-        val enabled = if (!stateFile.exists()) true else stateFile.readText().trim() == "1"
-        GenericLog.d("$FIELD: read enabled=$enabled")
-        enabled
-    }.onFailure {
-        GenericLog.e("$FIELD: read state failed", it)
-    }.getOrDefault(true)
+    fun isEnabled(): Boolean = enabledCache ?: refreshEnabled()
+
+    private fun refreshEnabled(): Boolean {
+        val enabled = runCatching {
+            if (!stateFile.exists()) true else stateFile.readText().trim() == "1"
+        }.onFailure {
+            GenericLog.e("$FIELD: read state failed", it)
+        }.getOrDefault(true)
+        enabledCache = enabled
+        GenericLog.i("$FIELD: state loaded enabled=$enabled")
+        return enabled
+    }
 
     fun setEnabled(enabled: Boolean): Boolean = runCatching {
         stateFile.parentFile?.mkdirs()
         stateFile.writeText(if (enabled) "1\n" else "0\n")
+        enabledCache = enabled
         GenericLog.i("$FIELD: state changed enabled=$enabled")
         true
     }.onFailure {
@@ -46,25 +62,46 @@ internal object ShortCodePriorityHook {
     @Suppress("UNCHECKED_CAST")
     fun install(loader: ClassLoader) {
         loadRanks()
-        val kernelClass = Class.forName("com.oplus.keyboard.kernel.Kernel", false, loader)
+        refreshEnabled()
+        val kernelClass = Class.forName(TargetRuntime.current.resources.kernelClass, false, loader)
         val composingField = kernelClass.declaredFields.firstOrNull { it.name == "composition" }?.apply {
             isAccessible = true
         }
-        val textField = Class.forName("com.oplus.keyboard.kernel.LocalCandidate", false, loader)
-            .declaredFields.firstOrNull { it.name == "text" }?.apply { isAccessible = true }
-        val candidateTextField = Class.forName("com.oplus.keyboard.kernel.Candidate", false, loader)
-            .declaredFields.firstOrNull { it.name == "text" }?.apply { isAccessible = true }
+        val localCandidateClass = runCatching {
+            Class.forName("com.oplus.keyboard.kernel.LocalCandidate", false, loader)
+        }.getOrNull()
+        val candidateClass = runCatching {
+            Class.forName("com.oplus.keyboard.kernel.Candidate", false, loader)
+        }.getOrNull()
+        val textField = localCandidateClass
+            ?.declaredFields?.firstOrNull { it.name == "text" }?.apply { isAccessible = true }
+        val candidateTextField = candidateClass
+            ?.declaredFields?.firstOrNull { it.name == "text" }?.apply { isAccessible = true }
         val kernelInstance = runCatching {
             kernelClass.getField("INSTANCE").get(null)
         }.getOrNull()
         if (composingField == null || textField == null || kernelInstance == null) {
-            GenericLog.e("$FIELD: required fields not found")
+            GenericLog.e("$FIELD: required kernel/candidate fields not found profile=${TargetRuntime.current.id}")
             return
         }
+        // The commit rewrite is an optional layer. A host without the Candidate wrapper or
+        // the commit accessors keeps the pure candidate re-order instead of failing install.
+        val getCandidatesLiveData = runCatching { kernelClass.getMethod("getCandidatesLiveData") }.getOrNull()
+        val liveDataGetValue = runCatching {
+            getCandidatesLiveData?.invoke(kernelInstance)?.javaClass?.getMethod("getValue")
+        }.getOrNull() ?: runCatching {
+            Class.forName("androidx.lifecycle.LiveData", false, loader).getMethod("getValue")
+        }.getOrNull()
+        GenericLog.i(
+            "$FIELD: profile=${TargetRuntime.current.id} kernel=${kernelClass.name} " +
+                "candidate=${candidateClass?.name ?: "missing"} liveData=${getCandidatesLiveData != null}",
+        )
+
         fun textOf(item: Any?): String? = runCatching {
-            when (item?.javaClass?.name) {
-                "com.oplus.keyboard.kernel.LocalCandidate" -> textField.get(item) as? String
-                "com.oplus.keyboard.kernel.Candidate" -> candidateTextField?.get(item) as? String
+            val value = item ?: return@runCatching null
+            when (value.javaClass) {
+                localCandidateClass -> textField.get(value) as? String
+                candidateClass -> candidateTextField?.get(value) as? String
                 else -> null
             }
         }.getOrNull()
@@ -75,26 +112,49 @@ internal object ShortCodePriorityHook {
                 composingField.get(kernelInstance)?.toString()?.lowercase()
             }.getOrNull() ?: return
             val order = ranks[code]?.takeIf { it.size >= 2 } ?: return
-            val texts = list.map { item -> textOf(item) }
-            val sorted = ArrayList<Any?>(list.size)
-            val used = BooleanArray(list.size)
-            for (word in order) {
-                val index = list.indices.firstOrNull { i -> texts[i] == word && !used[i] }
-                if (index != null) {
+            val size = list.size
+            val texts = arrayOfNulls<String>(size)
+            for (i in 0 until size) texts[i] = textOf(list[i])
+            val sorted = ArrayList<Any?>(size)
+            val used = BooleanArray(size)
+            if (order.size * size <= SMALL_SCAN_LIMIT) {
+                // Small lists: bounded scan, at most SMALL_SCAN_LIMIT comparisons.
+                for (word in order) {
+                    var match = -1
+                    for (i in 0 until size) {
+                        if (!used[i] && texts[i] == word) {
+                            match = i
+                            break
+                        }
+                    }
+                    if (match >= 0) {
+                        used[match] = true
+                        sorted.add(list[match])
+                    }
+                }
+            } else {
+                // Larger lists: index positions once, then O(1) lookup per order word.
+                val positions = HashMap<String, java.util.ArrayDeque<Int>>(minOf(size, 32))
+                for (i in 0 until size) {
+                    val text = texts[i] ?: continue
+                    positions.getOrPut(text) { java.util.ArrayDeque(1) }.addLast(i)
+                }
+                for (word in order) {
+                    val queue = positions[word] ?: continue
+                    val index = queue.removeFirst()
                     used[index] = true
                     sorted.add(list[index])
                 }
             }
-            for (i in list.indices) {
+            for (i in 0 until size) {
                 if (!used[i]) sorted.add(list[i])
             }
             if (label.startsWith("postValue")) {
-                sorted.firstOrNull()?.let { first -> textOf(first) }?.let { first ->
-                    lastVisibleFirst[code] = first
-                }
+                val first = sorted.firstOrNull()?.let { textOf(it) }
+                if (first != null) lastVisibleFirst[code] = first
             }
             if (sorted != list) {
-                for (i in list.indices) list[i] = sorted[i]
+                for (i in 0 until size) list[i] = sorted[i]
                 GenericLog.i(
                     "$FIELD: $label code=$code reordered ${texts.take(4)} -> " +
                         sorted.take(4).map { textOf(it) },
@@ -121,38 +181,53 @@ internal object ShortCodePriorityHook {
             installed++
         }
 
-        val liveDataClass = Class.forName("com.oplus.keyboard.kernel.CandidatesLivaData", false, loader)
-        for (method in liveDataClass.declaredMethods) {
-            if (method.name != "postValue" && method.name != "appendPostValue") continue
-            if (method.parameterTypes.firstOrNull() != List::class.java) continue
-            val name = method.name
-            YukiHookBridge.classicHook(method) {
-                before {
-                    // Must reorder before the host builds filteredCandidates and posts
-                    // CandidatesData; SafeLivedata dispatches synchronously on the main thread.
-                    for (index in 0..1) {
-                        val list = args.getOrNull(index) as? MutableList<Any?> ?: continue
-                        reorder(list, "$name#$index")
+        // Prefer the declared return type of Kernel.getCandidatesLiveData() over a hard-coded
+        // obfuscated class name, so a renamed LiveData subclass in another host still hooks.
+        val liveDataClass = getCandidatesLiveData?.returnType ?: runCatching {
+            Class.forName("com.oplus.keyboard.kernel.CandidatesLivaData", false, loader)
+        }.getOrNull()
+        if (liveDataClass == null) {
+            GenericLog.e("$FIELD: CandidatesLivaData not found profile=${TargetRuntime.current.id}")
+        } else {
+            for (method in liveDataClass.declaredMethods) {
+                if (method.name != "postValue" && method.name != "appendPostValue") continue
+                if (method.parameterTypes.firstOrNull() != List::class.java) continue
+                val name = method.name
+                YukiHookBridge.classicHook(method) {
+                    before {
+                        // Must reorder before the host builds filteredCandidates and posts
+                        // CandidatesData; SafeLivedata dispatches synchronously on the main thread.
+                        for (index in 0..1) {
+                            val list = args.getOrNull(index) as? MutableList<Any?> ?: continue
+                            reorder(list, "$name#$index")
+                        }
                     }
                 }
+                installed++
             }
-            installed++
-        }
 
-        for (method in liveDataClass.declaredMethods) {
-            if (method.name != "filterCandidate") continue
-            if (method.parameterTypes.size != 1 || method.parameterTypes[0] != List::class.java) continue
-            if (method.returnType != List::class.java) continue
-            YukiHookBridge.classicHook(method) {
-                after {
-                    val list = result as? MutableList<Any?> ?: return@after
-                    reorder(list, "filterCandidate")
+            for (method in liveDataClass.declaredMethods) {
+                if (method.name != "filterCandidate") continue
+                if (method.parameterTypes.size != 1 || method.parameterTypes[0] != List::class.java) continue
+                if (method.returnType != List::class.java) continue
+                YukiHookBridge.classicHook(method) {
+                    after {
+                        val list = result as? MutableList<Any?> ?: return@after
+                        reorder(list, "filterCandidate")
+                    }
                 }
+                installed++
             }
-            installed++
         }
 
-        installSpaceCommitHook(loader, kernelClass, kernelInstance, candidateTextField)
+        installSpaceCommitHook(
+            loader = loader,
+            kernelInstance = kernelInstance,
+            candidateClass = candidateClass,
+            candidateTextField = candidateTextField,
+            getCandidatesLiveData = getCandidatesLiveData,
+            liveDataGetValue = liveDataGetValue,
+        )
         GenericLog.i("$FIELD: installed $installed methods enabled=${isEnabled()} codes=${ranks.size}")
     }
 
@@ -171,49 +246,82 @@ internal object ShortCodePriorityHook {
      * calling the setter. `getCommitText()` is therefore hooked as well: for any non-empty
      * commit whose pre-process composition is a short code, the returned text is replaced by
      * the first candidate that was actually shown for that code.
+     *
+     * Version adaptation: the processor class is discovered by known name with a fallback scan
+     * of `KernelInput` nested classes, the pre-process composition is read through its public
+     * getter (private field as fallback), and every accessor is optional. When a host version
+     * lacks them, the hook logs availability and leaves the candidate re-order working.
      */
     @Suppress("UNCHECKED_CAST")
     private fun installSpaceCommitHook(
         loader: ClassLoader,
-        kernelClass: Class<*>,
         kernelInstance: Any,
+        candidateClass: Class<*>?,
         candidateTextField: java.lang.reflect.Field?,
+        getCandidatesLiveData: java.lang.reflect.Method?,
+        liveDataGetValue: java.lang.reflect.Method?,
     ) {
         val processorClass = runCatching {
             Class.forName("com.oplus.keyboard.kernel.KernelInput\$KernelInputProcessor", false, loader)
-        }.getOrNull() ?: return
-        val composingBeforeField = runCatching {
-            processorClass.getDeclaredField("composingBeforeProcess").apply { isAccessible = true }
+        }.getOrNull()
+        val resolvedProcessor = processorClass ?: runCatching {
+            Class.forName("com.oplus.keyboard.kernel.KernelInput", false, loader)
+                .declaredClasses.firstOrNull { candidate ->
+                    candidate.declaredMethods.any { it.name == "getCommitText" && it.parameterTypes.isEmpty() }
+                }
+        }.getOrNull()
+        if (resolvedProcessor == null) {
+            GenericLog.i("$FIELD: commit hooks unavailable (processor not found); candidate order only")
+            return
+        }
+        val getComposingBefore = runCatching {
+            resolvedProcessor.getMethod("getComposingBeforeProcess")
+        }.getOrNull()
+        val composingBeforeField = if (getComposingBefore == null) {
+            runCatching {
+                resolvedProcessor.getDeclaredField("composingBeforeProcess").apply { isAccessible = true }
+            }.getOrNull()
+        } else null
+
+        fun composingBefore(target: Any?): String? = runCatching {
+            if (target == null) return@runCatching null
+            val value = if (getComposingBefore != null) {
+                getComposingBefore.invoke(target)
+            } else {
+                composingBeforeField?.get(target)
+            }
+            value?.toString()
         }.getOrNull()
 
         fun visibleFirst(): String? = runCatching {
-            val liveData = kernelClass.getMethod("getCandidatesLiveData").invoke(kernelInstance)
-            val list = liveData.javaClass.getMethod("getValue").invoke(liveData) as? List<Any?>
-            val firstCandidate = list?.firstOrNull() ?: return@runCatching null
+            val getLive = getCandidatesLiveData ?: return@runCatching null
+            val getValue = liveDataGetValue ?: return@runCatching null
+            val liveData = getLive.invoke(kernelInstance) ?: return@runCatching null
+            val list = getValue.invoke(liveData) as? List<*> ?: return@runCatching null
+            val firstCandidate = list.firstOrNull() ?: return@runCatching null
             val textField = candidateTextField ?: return@runCatching null
-            if (firstCandidate.javaClass.name == "com.oplus.keyboard.kernel.Candidate") {
-                textField.get(firstCandidate) as? String
-            } else null
+            if (firstCandidate.javaClass == candidateClass) textField.get(firstCandidate) as? String else null
         }.getOrNull()
 
         val setCommitText = runCatching {
-            processorClass.getDeclaredMethod("setCommitText", String::class.java)
+            resolvedProcessor.getDeclaredMethod("setCommitText", String::class.java)
         }.getOrNull()
         if (setCommitText != null) {
             YukiHookBridge.classicHook(setCommitText) {
                 before {
                     val original = args.getOrNull(0) as? String ?: return@before
                     if (original.isEmpty()) return@before
-                    val code = runCatching { composingBeforeField?.get(instance)?.toString() }.getOrNull()
-                        ?: return@before
-                    val order = ranks[code.lowercase()] ?: return@before
+                    val key = composingBefore(instance)?.lowercase() ?: return@before
+                    val order = ranks[key] ?: return@before
                     if (order.size < 2) return@before
+                    val remembered = lastVisibleFirst[key]
+                    if (remembered != null && original == remembered) return@before
                     // Only trust the live list when its first item belongs to this code's
                     // re-ordered candidates; otherwise fall back to the last list shown for it.
                     val live = visibleFirst()?.takeIf { it in order }
-                    val target = live ?: lastVisibleFirst[code.lowercase()] ?: order.firstOrNull()
+                    val target = live ?: remembered ?: order.firstOrNull()
                     if (!target.isNullOrEmpty() && target != original) {
-                        GenericLog.i("$FIELD: spaceRewrite code=$code commit [$original] -> [$target]")
+                        GenericLog.i("$FIELD: spaceRewrite code=$key commit [$original] -> [$target]")
                         args[0] = target
                     }
                 }
@@ -221,37 +329,38 @@ internal object ShortCodePriorityHook {
         }
 
         val getCommitText = runCatching {
-            processorClass.getDeclaredMethod("getCommitText")
+            resolvedProcessor.getDeclaredMethod("getCommitText")
         }.getOrNull()
         if (getCommitText != null) {
             YukiHookBridge.classicHook(getCommitText) {
                 after {
                     val current = result as? String ?: return@after
                     if (current.isEmpty() || !isEnabled()) return@after
-                    val code = runCatching { composingBeforeField?.get(instance)?.toString() }.getOrNull()
-                        ?: return@after
-                    val order = ranks[code.lowercase()] ?: return@after
+                    val key = composingBefore(instance)?.lowercase() ?: return@after
+                    val order = ranks[key] ?: return@after
                     if (order.size < 2) return@after
+                    val remembered = lastVisibleFirst[key]
+                    if (remembered != null && remembered == current) return@after
                     val live = visibleFirst()
-                    val remembered = lastVisibleFirst[code.lowercase()]
                     // On a fifth-key top-screen the live list may already belong to the new
                     // composition (the 5th key's own candidates). Only accept it if its first
                     // item is one of this code's re-ordered candidates.
                     val liveValid = live?.takeIf { it in order }
                     val target = liveValid ?: remembered ?: order.firstOrNull()
-                    GenericLog.d(
-                        "$FIELD: commitTextHook code=$code current=[$current] live=[$live] " +
-                            "remembered=[$remembered] target=[$target]",
-                    )
                     if (!target.isNullOrEmpty() && target != current) {
-                        GenericLog.i("$FIELD: autoCommitRewrite code=$code commit [$current] -> [$target]")
+                        GenericLog.d(
+                            "$FIELD: commitTextHook code=$key current=[$current] live=[$live] " +
+                                "remembered=[$remembered] target=[$target]",
+                        )
+                        GenericLog.i("$FIELD: autoCommitRewrite code=$key commit [$current] -> [$target]")
                         result = target
                     }
                 }
             }
         }
         GenericLog.i(
-            "$FIELD: installed commit hooks setCommitText=$setCommitText getCommitText=$getCommitText",
+            "$FIELD: commit hooks setCommitText=${setCommitText != null} getCommitText=${getCommitText != null} " +
+                "composingBefore=${getComposingBefore != null || composingBeforeField != null}",
         )
     }
 
@@ -259,7 +368,7 @@ internal object ShortCodePriorityHook {
 
     private fun loadRanks() {
         val activeSlot = runCatching {
-            Regex("\"activeSlot\"\\s*:\\s*(\\d+)")
+            ACTIVE_SLOT
                 .find(File("${TargetRuntime.current.schemesDir}/registry.json").readText())
                 ?.groupValues?.get(1)?.toInt() ?: 1
         }.getOrDefault(1)
@@ -268,10 +377,10 @@ internal object ShortCodePriorityHook {
         runCatching {
             table.useLines { lines ->
                 for (line in lines) {
-                    val parts = line.split('\t')
-                    if (parts.size != 2) continue
-                    val code = parts[1].trim().lowercase()
-                    val word = parts[0].trim()
+                    val tab = line.indexOf('\t')
+                    if (tab <= 0 || line.indexOf('\t', tab + 1) >= 0) continue
+                    val word = line.substring(0, tab).trim()
+                    val code = line.substring(tab + 1).trim().lowercase()
                     if (code.isEmpty() || code.length > 4 || word.isEmpty()) continue
                     val list = built.getOrPut(code) { ArrayList() }
                     if (list.size < 16 && word !in list) list.add(word)
@@ -283,5 +392,9 @@ internal object ShortCodePriorityHook {
         }.onFailure { GenericLog.e("$FIELD: load ranks failed", it) }
     }
 
-    fun dispose() = Unit
+    fun dispose() {
+        ranks = emptyMap()
+        lastVisibleFirst.clear()
+        enabledCache = null
+    }
 }
