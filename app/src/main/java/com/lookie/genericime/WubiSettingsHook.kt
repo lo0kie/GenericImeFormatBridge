@@ -48,6 +48,10 @@ internal object WubiSettingsHook {
 
     private val importBusy = AtomicBoolean(false)
     @Volatile private var importExecutor = newImportExecutor()
+    private data class MethodKey(val clazz: Class<*>, val name: String, val paramTypes: List<Class<*>>)
+    private val methodCache = HashMap<MethodKey, Method?>()
+    private data class LineCountKey(val path: String, val length: Long, val modified: Long)
+    private val lineCountCache = HashMap<LineCountKey, Long>()
 
     private fun newImportExecutor() = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "GenericImeImport").apply { isDaemon = true }
@@ -1105,9 +1109,15 @@ internal object WubiSettingsHook {
         return "${formatBytes(size)} · $count 条编码"
     }
 
-    private fun countSchemeLines(file: File): Long = runCatching {
-        file.useLines { lines -> lines.count { it.isNotBlank() }.toLong() }
-    }.getOrDefault(0L)
+    private fun countSchemeLines(file: File): Long {
+        val key = LineCountKey(file.absolutePath, file.length(), file.lastModified())
+        synchronized(lineCountCache) { lineCountCache[key]?.let { return it } }
+        val count = runCatching {
+            file.useLines { lines -> lines.count { it.isNotBlank() }.toLong() }
+        }.getOrDefault(0L)
+        synchronized(lineCountCache) { lineCountCache[key] = count }
+        return count
+    }
 
     private fun formatBytes(bytes: Long): String = when {
         bytes >= 1024L * 1024 * 1024 ->
@@ -1179,12 +1189,21 @@ internal object WubiSettingsHook {
     }
 
     private fun findMethod(clazz: Class<*>, name: String, paramTypes: Array<Class<*>>): Method? {
+        val key = MethodKey(clazz, name, paramTypes.toList())
+        synchronized(methodCache) {
+            if (methodCache.containsKey(key)) return methodCache[key]
+        }
         var current: Class<*>? = clazz
         while (current != null) {
-            current.declaredMethods.firstOrNull { matches(it, name, paramTypes) }?.let { return it }
+            current.declaredMethods.firstOrNull { matches(it, name, paramTypes) }?.let {
+                synchronized(methodCache) { methodCache[key] = it }
+                return it
+            }
             current = current.superclass
         }
-        return clazz.methods.firstOrNull { matches(it, name, paramTypes) }
+        val fallback = clazz.methods.firstOrNull { matches(it, name, paramTypes) }
+        synchronized(methodCache) { methodCache[key] = fallback }
+        return fallback
     }
 
     private fun matches(method: Method, name: String, paramTypes: Array<Class<*>>): Boolean {

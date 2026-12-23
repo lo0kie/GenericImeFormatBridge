@@ -26,6 +26,9 @@ object SchemeRegistryStore {
 
     private const val TAG = "GenericIme"
     private const val MAX_SLOTS = CAPACITY
+    private data class RegistryCacheKey(val path: String, val length: Long, val modified: Long)
+    private data class RegistryCacheValue(val key: RegistryCacheKey, val registry: SchemeRegistry)
+    @Volatile private var registryCache: RegistryCacheValue? = null
 
     /** Generic roles plus profile legacy aliases; no longer the sole write logic. */
     private val TABLE_KEYS: Set<String>
@@ -42,6 +45,8 @@ object SchemeRegistryStore {
 
     fun read(): SchemeRegistry {
         val file = File(REGISTRY_FILE)
+        val cacheKey = RegistryCacheKey(file.absolutePath, file.length(), file.lastModified())
+        registryCache?.takeIf { it.key == cacheKey }?.let { return it.registry }
         if (!file.exists()) return emptyRegistry()
 
         val text = try {
@@ -59,7 +64,9 @@ object SchemeRegistryStore {
         }
 
         return try {
-            parseRegistry(JSONObject(text))
+            val parsed = parseRegistry(JSONObject(text))
+            registryCache = RegistryCacheValue(cacheKey, parsed)
+            parsed
         } catch (t: Throwable) {
             Log.w(TAG, "corrupt registry path=${file.absolutePath} error=${t.message}", t)
             backupOrDelete(file)
@@ -75,6 +82,7 @@ object SchemeRegistryStore {
     fun clear() {
         deleteIfExists(File(REGISTRY_FILE))
         deleteIfExists(File("$REGISTRY_FILE.tmp"))
+        registryCache = null
     }
 
     fun upsert(entry: SchemeEntry): SchemeRegistry {
@@ -445,6 +453,7 @@ object SchemeRegistryStore {
     }
 
     private fun writeAtomic(file: File, text: String) {
+        registryCache = null
         val dir = file.parentFile ?: throw IOException("missing parent for ${file.absolutePath}")
         if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
             throw IOException("failed to create dir ${dir.absolutePath}")
@@ -473,6 +482,7 @@ object SchemeRegistryStore {
     }
 
     private fun backupOrDelete(file: File) {
+        registryCache = null
         if (!file.exists()) return
         val parent = file.parentFile
         val backup = if (parent != null) {
