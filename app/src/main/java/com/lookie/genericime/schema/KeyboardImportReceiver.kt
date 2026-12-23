@@ -204,14 +204,18 @@ internal class KeyboardImportReceiver : BroadcastReceiver() {
         return null
     }
 
+    private val SLOT_INLINE = Regex("slot\\s*[=:]?\\s*([1-3])\\b", RegexOption.IGNORE_CASE)
+    private val SLOT_BRACKET = Regex("[\\[(]\\s*([1-3])\\s*[\\])]")
+    private val SLOT_PREFIX = Regex("^\\s*([1-3])\\s*[\\-.:|)]")
+
     private fun extractSlotFromLine(line: String): Int? {
-        Regex("slot\\s*[=:]?\\s*([1-3])\\b", RegexOption.IGNORE_CASE).find(line)?.let {
+        SLOT_INLINE.find(line)?.let {
             return it.groupValues[1].toIntOrNull()
         }
-        Regex("[\\[(]\\s*([1-3])\\s*[\\])]").find(line)?.let {
+        SLOT_BRACKET.find(line)?.let {
             return it.groupValues[1].toIntOrNull()
         }
-        Regex("^\\s*([1-3])\\s*[\\-.:|)]").find(line)?.let {
+        SLOT_PREFIX.find(line)?.let {
             return it.groupValues[1].toIntOrNull()
         }
         return null

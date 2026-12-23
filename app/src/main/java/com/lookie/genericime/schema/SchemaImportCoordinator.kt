@@ -22,6 +22,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.reflect.Method
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -112,7 +113,7 @@ object SchemaImportCoordinator {
             val pendingName = selected.first
             val bytes = selected.second
             sourceSha = sha256Hex(bytes)
-            importBytesLocked(pendingName, bytes, 0, null)
+            importBytesLocked(pendingName, bytes, 0, null, sourceShaHint = sourceSha)
         } catch (t: Throwable) {
             val error = describe(t)
             writeFailedState(0, schemaId, version, sourceSha, mode, fstPair, error = error)
@@ -142,7 +143,7 @@ object SchemaImportCoordinator {
             val displayName = name ?: file.nameWithoutExtension.ifBlank { pendingName.substringBefore('.') }
             sourceSha = sha256Hex(bytes)
             Log.i(TAG, "import from path=$path name=$pendingName slot=$slot size=${bytes.size}")
-            importBytesLocked(pendingName, bytes, slot, displayName, format, formatVersion)
+            importBytesLocked(pendingName, bytes, slot, displayName, format, formatVersion, sourceSha)
         } catch (t: Throwable) {
             val error = describe(t)
             writeFailedState(slot, schemaId, version, sourceSha, mode, fstPair, error = error)
@@ -173,7 +174,7 @@ object SchemaImportCoordinator {
             val displayName = name ?: leaf.substringBeforeLast('.', leaf)
             sourceSha = sha256Hex(bytes)
             Log.i(TAG, "import from uri=$uri name=$pendingName slot=$slot size=${bytes.size}")
-            importBytesLocked(pendingName, bytes, slot, displayName, format, formatVersion)
+            importBytesLocked(pendingName, bytes, slot, displayName, format, formatVersion, sourceSha)
         } catch (t: Throwable) {
             val error = describe(t)
             writeFailedState(slot, schemaId, version, sourceSha, mode, fstPair, error = error)
@@ -189,6 +190,7 @@ object SchemaImportCoordinator {
         requestedName: String?,
         format: String? = null,
         formatVersion: String? = null,
+        sourceShaHint: String = "",
     ): Boolean {
         var slot = requestedSlot
         var schemaId = ""
@@ -205,7 +207,7 @@ object SchemaImportCoordinator {
         Log.i(TAG, "import format=${format ?: "-"} formatVersion=${formatVersion ?: "-"} pendingName=$pendingName")
 
         try {
-            sourceSha = sha256Hex(bytes)
+            sourceSha = sourceShaHint.ifEmpty { sha256Hex(bytes) }
             if (sourceSha.isEmpty()) throw IllegalArgumentException("empty import payload")
             sourceSize = bytes.size.toLong()
 
@@ -246,7 +248,7 @@ object SchemaImportCoordinator {
             var targets: List<String> = DEFAULT_TARGETS
             if (isZipPayload(bytes, pendingName)) {
                 val content = SchemaPackage.parseAndVerify(bytes)
-                val manifest = FormatRegistry.parseManifest(
+                val manifest = (content.parsedManifest as? ImportManifest) ?: FormatRegistry.parseManifest(
                     JSONObject(content.manifestJson.ifBlank { legacyManifestJson(content.manifest).toString() }),
                     profile,
                 )
@@ -365,7 +367,7 @@ object SchemaImportCoordinator {
             )
             stateWritten = true
             DigestUtil.copyAtomic(slotOutput, stage, backup = false)
-            if (!GenericImeRuntime.stageIfPresent(outputSha)) {
+            if (!GenericImeRuntime.stageIfPresent(outputSha, prevalidated = true)) {
                 throw IOException("stageIfPresent returned false")
             }
 
@@ -499,7 +501,7 @@ object SchemaImportCoordinator {
             )
             stateWritten = true
             DigestUtil.copyAtomic(output, stage, backup = false)
-            if (!GenericImeRuntime.stageIfPresent(sha)) throw IOException("stageIfPresent returned false")
+            if (!GenericImeRuntime.stageIfPresent(sha, prevalidated = true)) throw IOException("stageIfPresent returned false")
             stateWritten = false
             runCatching { previousStage?.delete() }.let { }
             runCatching { writeAppliedLedger(activeEntry.sourceSha256, activeEntry.id, activeEntry.version, activeEntry.mode) }
@@ -675,11 +677,16 @@ object SchemaImportCoordinator {
     }
 
 
+    private val currentApplicationMethod: Method? by lazy {
+        runCatching {
+            Class.forName("android.app.ActivityThread")
+                .getDeclaredMethod("currentApplication")
+                .apply { isAccessible = true }
+        }.getOrNull()
+    }
+
     private fun currentContext(): Context? = try {
-        val thread = Class.forName("android.app.ActivityThread")
-        val method = thread.getDeclaredMethod("currentApplication")
-        method.isAccessible = true
-        method.invoke(null) as? Context
+        currentApplicationMethod?.invoke(null) as? Context
     } catch (t: Throwable) {
         Log.w(TAG, "currentContext failed error=${t.message}")
         null

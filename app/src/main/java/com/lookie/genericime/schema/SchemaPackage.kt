@@ -82,6 +82,8 @@ data class SchemeContent(
     val legacyTables: Map<String, String> = emptyMap(),
     /** Original manifest JSON, preserved for format-specific plan resolution. */
     val manifestJson: String = "",
+    /** Already-parsed manifest (avoids parsing the same JSON a second time in the coordinator). */
+    val parsedManifest: Any? = null,
 )
 
 /** 顶层入口，等价于 [SchemaPackage.parseAndVerify]。 */
@@ -234,6 +236,7 @@ object SchemaPackage {
             formatParams = formatParams,
             legacyTables = decoded.legacy,
             manifestJson = manifestText,
+            parsedManifest = imported,
         )
     }
 
@@ -283,9 +286,10 @@ object SchemaPackage {
                 ?: throw IllegalArgumentException("BAD_ACTIVATION_TARGET=$raw")
             normalized.put(targetId)
         }
-        val copy = JSONObject(obj.toString())
-        copy.optJSONObject("activation")?.put("targets", normalized)
-        return copy
+        // Mutate the freshly parsed manifest in place; the old JSONObject(obj.toString())
+        // round-trip was a full deep copy of a JSON object used nowhere else.
+        activation.put("targets", normalized)
+        return obj
     }
 
     private fun buildSlots(
