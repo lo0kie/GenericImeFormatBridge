@@ -18,7 +18,6 @@ import java.io.File
  */
 internal object ShortCodePriorityHook {
     private const val FIELD = "shortCodePriority"
-    private const val SMALL_SCAN_LIMIT = 128
     private val ACTIVE_SLOT = Regex("\"activeSlot\"\\s*:\\s*(\\d+)")
 
     @Volatile
@@ -34,6 +33,13 @@ internal object ShortCodePriorityHook {
 
     /** First visible candidate per code, recorded when a re-ordered list is published to the UI. */
     private val lastVisibleFirst = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private const val LAST_VISIBLE_CAP = 4096
+
+    private fun rememberVisible(code: String, value: String?) {
+        if (value == null) return
+        if (lastVisibleFirst.size >= LAST_VISIBLE_CAP) lastVisibleFirst.clear()
+        lastVisibleFirst[code] = value
+    }
 
     private val stateFile: File get() = File("${TargetRuntime.current.shortCodePriorityStateFile}")
 
@@ -112,54 +118,57 @@ internal object ShortCodePriorityHook {
             val code = runCatching {
                 composingField.get(kernelInstance)?.toString()?.lowercase()
             }.getOrNull() ?: return
-            val order = ranks[code]?.takeIf { it.size >= 2 } ?: return
+            // A code can have a single canonical entry (e.g. hpzd -> 分钟) while the host
+            // candidate list also contains prefix candidates. The official order still has
+            // to win, so accept single-entry orders too.
+            val order = ranks[code] ?: return
             val size = list.size
-            val texts = arrayOfNulls<String>(size)
-            for (i in 0 until size) texts[i] = textOf(list[i])
-            val sorted = ArrayList<Any?>(size)
-            val used = BooleanArray(size)
-            if (order.size * size <= SMALL_SCAN_LIMIT) {
-                // Small lists: bounded scan, at most SMALL_SCAN_LIMIT comparisons.
-                for (word in order) {
-                    var match = -1
-                    for (i in 0 until size) {
-                        if (!used[i] && texts[i] == word) {
-                            match = i
-                            break
-                        }
-                    }
-                    if (match >= 0) {
-                        used[match] = true
-                        sorted.add(list[match])
+            if (order.size == 1) {
+                // Fast path for the common single-entry order: most codes have one
+                // canonical word. Avoid the texts/used/sorted allocations; the top check
+                // is O(1) and the otherwise rare move-to-front is one linear scan.
+                val word = order[0]
+                if (textOf(list[0]) == word) {
+                    if (label.startsWith("postValue")) rememberVisible(code, word)
+                    return
+                }
+                var match = -1
+                for (i in 1 until size) {
+                    if (textOf(list[i]) == word) {
+                        match = i
+                        break
                     }
                 }
-            } else {
-                // Larger lists: index positions once, then O(1) lookup per order word.
-                val positions = HashMap<String, java.util.ArrayDeque<Int>>(minOf(size, 32))
-                for (i in 0 until size) {
-                    val text = texts[i] ?: continue
-                    positions.getOrPut(text) { java.util.ArrayDeque(1) }.addLast(i)
+                if (match < 0) {
+                    if (label.startsWith("postValue")) rememberVisible(code, textOf(list[0]))
+                    return
                 }
-                for (word in order) {
-                    val queue = positions[word] ?: continue
-                    val index = queue.removeFirst()
-                    used[index] = true
-                    sorted.add(list[index])
-                }
+                val found = list.removeAt(match)
+                list.add(0, found)
+                if (label.startsWith("postValue")) rememberVisible(code, word)
+                GenericLog.i("$FIELD: $label code=$code single-order move to front [${textOf(list[0])}] from=$match")
+                return
             }
-            for (i in 0 until size) {
-                if (!used[i]) sorted.add(list[i])
+            // In-place stable selection: move each canonical word to the front in order.
+            // No texts/used/sorted arrays and no HashMap allocation per candidate update.
+            var out = 0
+            var changed = false
+            for (word in order) {
+                var i = out
+                while (i < size && textOf(list[i]) != word) i++
+                if (i == size) continue
+                if (i != out) {
+                    val moved = list.removeAt(i)
+                    list.add(out, moved)
+                    changed = true
+                }
+                out++
             }
             if (label.startsWith("postValue")) {
-                val first = sorted.firstOrNull()?.let { textOf(it) }
-                if (first != null) lastVisibleFirst[code] = first
+                rememberVisible(code, textOf(list[0]))
             }
-            if (sorted != list) {
-                for (i in 0 until size) list[i] = sorted[i]
-                GenericLog.i(
-                    "$FIELD: $label code=$code reordered ${texts.take(4)} -> " +
-                        sorted.take(4).map { textOf(it) },
-                )
+            if (changed) {
+                GenericLog.i("$FIELD: $label code=$code reordered top=${(0 until minOf(4, size)).map { textOf(list[it]) }}")
             }
         }
 
@@ -356,7 +365,6 @@ internal object ShortCodePriorityHook {
                     if (spaceKeyCode == null || x11 != spaceKeyCode) return@before
                     val key = composing?.lowercase() ?: return@before
                     val order = ranks[key] ?: return@before
-                    if (order.size < 2) return@before
                     val remembered = lastVisibleFirst[key]
                     if (remembered != null && original == remembered) return@before
                     // Only trust the live list when its first item belongs to this code's
@@ -382,7 +390,6 @@ internal object ShortCodePriorityHook {
                     if (returnKeyCode != null && x11KeyCode(instance) == returnKeyCode) return@after
                     val key = composingBefore(instance)?.lowercase() ?: return@after
                     val order = ranks[key] ?: return@after
-                    if (order.size < 2) return@after
                     val remembered = lastVisibleFirst[key]
                     if (remembered != null && remembered == current) return@after
                     val live = visibleFirst()
