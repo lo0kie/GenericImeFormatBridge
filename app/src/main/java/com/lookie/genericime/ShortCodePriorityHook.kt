@@ -12,12 +12,17 @@ import java.io.File
  *
  * When enabled, this hook re-orders short-code (1..4 letter) candidates according to
  * the active schema's canonical TSV line order; unlisted host candidates stay after.
+ * The SPACE/RETURN default commit is rewritten to the first visible candidate so the
+ * committed word always matches the re-ordered list shown to the user.
  */
 internal object ShortCodePriorityHook {
     private const val FIELD = "shortCodePriority"
 
     @Volatile
     private var ranks: Map<String, List<String>> = emptyMap()
+
+    /** First visible candidate per code, recorded when a re-ordered list is published to the UI. */
+    private val lastVisibleFirst = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private val stateFile: File get() = File("${TargetRuntime.current.shortCodePriorityStateFile}")
 
@@ -83,6 +88,11 @@ internal object ShortCodePriorityHook {
             for (i in list.indices) {
                 if (!used[i]) sorted.add(list[i])
             }
+            if (label.startsWith("postValue")) {
+                sorted.firstOrNull()?.let { first -> textOf(first) }?.let { first ->
+                    lastVisibleFirst[code] = first
+                }
+            }
             if (sorted != list) {
                 for (i in list.indices) list[i] = sorted[i]
                 GenericLog.i(
@@ -141,7 +151,108 @@ internal object ShortCodePriorityHook {
             }
             installed++
         }
+
+        installSpaceCommitHook(loader, kernelClass, kernelInstance, candidateTextField)
         GenericLog.i("$FIELD: installed $installed methods enabled=${isEnabled()} codes=${ranks.size}")
+    }
+
+    /**
+     * The host native engine keeps its own candidate order and index-based selection.
+     * The SPACE/RETURN default-commit path (`KernelInputProcessor.processCommitKeyOnly$2`)
+     * stores `Engine.getCommit()` into `KernelInputProcessor.commitText` BEFORE our re-order
+     * of the visible candidate list. Rewrite that commit text to the first visible
+     * (re-ordered) candidate when it differs, so SPACE commits what the user actually sees.
+     *
+     * `KernelInputProcessor.setCommitText(String)` is only called from the commit-key coroutine
+     * (`processCommitKeyOnly$2`), so the rewrite is scoped to SPACE/RETURN default commits.
+     *
+     * A fifth key on a 4-letter code (五码顶屏) auto-commits through the normal key-processing
+     * path (`processAndGetLocalCandidates`), which assigns `this.commitText` directly without
+     * calling the setter. `getCommitText()` is therefore hooked as well: for any non-empty
+     * commit whose pre-process composition is a short code, the returned text is replaced by
+     * the first candidate that was actually shown for that code.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun installSpaceCommitHook(
+        loader: ClassLoader,
+        kernelClass: Class<*>,
+        kernelInstance: Any,
+        candidateTextField: java.lang.reflect.Field?,
+    ) {
+        val processorClass = runCatching {
+            Class.forName("com.oplus.keyboard.kernel.KernelInput\$KernelInputProcessor", false, loader)
+        }.getOrNull() ?: return
+        val composingBeforeField = runCatching {
+            processorClass.getDeclaredField("composingBeforeProcess").apply { isAccessible = true }
+        }.getOrNull()
+
+        fun visibleFirst(): String? = runCatching {
+            val liveData = kernelClass.getMethod("getCandidatesLiveData").invoke(kernelInstance)
+            val list = liveData.javaClass.getMethod("getValue").invoke(liveData) as? List<Any?>
+            val firstCandidate = list?.firstOrNull() ?: return@runCatching null
+            val textField = candidateTextField ?: return@runCatching null
+            if (firstCandidate.javaClass.name == "com.oplus.keyboard.kernel.Candidate") {
+                textField.get(firstCandidate) as? String
+            } else null
+        }.getOrNull()
+
+        val setCommitText = runCatching {
+            processorClass.getDeclaredMethod("setCommitText", String::class.java)
+        }.getOrNull()
+        if (setCommitText != null) {
+            YukiHookBridge.classicHook(setCommitText) {
+                before {
+                    val original = args.getOrNull(0) as? String ?: return@before
+                    if (original.isEmpty()) return@before
+                    val code = runCatching { composingBeforeField?.get(instance)?.toString() }.getOrNull()
+                        ?: return@before
+                    val order = ranks[code.lowercase()] ?: return@before
+                    if (order.size < 2) return@before
+                    // Only trust the live list when its first item belongs to this code's
+                    // re-ordered candidates; otherwise fall back to the last list shown for it.
+                    val live = visibleFirst()?.takeIf { it in order }
+                    val target = live ?: lastVisibleFirst[code.lowercase()] ?: order.firstOrNull()
+                    if (!target.isNullOrEmpty() && target != original) {
+                        GenericLog.i("$FIELD: spaceRewrite code=$code commit [$original] -> [$target]")
+                        args[0] = target
+                    }
+                }
+            }
+        }
+
+        val getCommitText = runCatching {
+            processorClass.getDeclaredMethod("getCommitText")
+        }.getOrNull()
+        if (getCommitText != null) {
+            YukiHookBridge.classicHook(getCommitText) {
+                after {
+                    val current = result as? String ?: return@after
+                    if (current.isEmpty() || !isEnabled()) return@after
+                    val code = runCatching { composingBeforeField?.get(instance)?.toString() }.getOrNull()
+                        ?: return@after
+                    val order = ranks[code.lowercase()] ?: return@after
+                    if (order.size < 2) return@after
+                    val live = visibleFirst()
+                    val remembered = lastVisibleFirst[code.lowercase()]
+                    // On a fifth-key top-screen the live list may already belong to the new
+                    // composition (the 5th key's own candidates). Only accept it if its first
+                    // item is one of this code's re-ordered candidates.
+                    val liveValid = live?.takeIf { it in order }
+                    val target = liveValid ?: remembered ?: order.firstOrNull()
+                    GenericLog.d(
+                        "$FIELD: commitTextHook code=$code current=[$current] live=[$live] " +
+                            "remembered=[$remembered] target=[$target]",
+                    )
+                    if (!target.isNullOrEmpty() && target != current) {
+                        GenericLog.i("$FIELD: autoCommitRewrite code=$code commit [$current] -> [$target]")
+                        result = target
+                    }
+                }
+            }
+        }
+        GenericLog.i(
+            "$FIELD: installed commit hooks setCommitText=$setCommitText getCommitText=$getCommitText",
+        )
     }
 
     fun reload() = loadRanks()
@@ -167,6 +278,7 @@ internal object ShortCodePriorityHook {
                 }
             }
             ranks = built
+            lastVisibleFirst.clear()
             GenericLog.i("$FIELD: loaded ${built.size} short-code orders from ${table.name}")
         }.onFailure { GenericLog.e("$FIELD: load ranks failed", it) }
     }
