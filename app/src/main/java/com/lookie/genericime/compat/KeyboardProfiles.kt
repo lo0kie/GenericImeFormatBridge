@@ -16,6 +16,7 @@ internal data class EngineHookProfile(
 internal data class ResourceHookProfile(
     val resourceUtilClasses: List<String>,
     val resourceRefreshMethods: List<String>,
+    val resourceRefreshSync: Boolean = false,
     val kernelClass: String,
     val kernelRestartMethods: List<String>,
     val vocabularyClass: String,
@@ -138,13 +139,14 @@ internal data class KeyboardProfile(
 internal object KeyboardProfiles {
     const val TAG = "GenericIme"
 
-    private const val CURRENT_VERSION_CODE = 1519025L
+    private const val V1_10_23_17_VERSION_CODE = 1520023L
+    private const val V1_9_25_17_VERSION_CODE = 1519025L
 
-    val CURRENT = KeyboardProfile(
+    val V1_9_25_17 = KeyboardProfile(
         id = "oplus-keyboard-1.9.25.17",
         versionNamePrefixes = setOf("1.9.25.17"),
         versionNameBelow = null,
-        versionCode = CURRENT_VERSION_CODE,
+        versionCode = V1_9_25_17_VERSION_CODE,
         versionCodeBelow = null,
         targetPackage = "com.oplus.keyboard",
         appDataRoot = "/data/user/0/com.oplus.keyboard",
@@ -160,7 +162,7 @@ internal object KeyboardProfiles {
             inputTypeArgIndex = 0,
         ),
         resources = ResourceHookProfile(
-            resourceUtilClasses = listOf("com.oplus.keyboard.base.util.C0924e"),
+            resourceUtilClasses = listOf("com.oplus.keyboard.base.util.e"),
             resourceRefreshMethods = listOf("d"),
             kernelClass = "com.oplus.keyboard.kernel.Kernel",
             kernelRestartMethods = listOf("restartForVocabulary", "restartEngine", "tryStartUpAfterStop"),
@@ -215,16 +217,62 @@ internal object KeyboardProfiles {
     )
 
     /** 旧版本资源链保留；FST 9/11 只作为旧 profile 的默认值，不用于当前 so。 */
-    val LEGACY = CURRENT.copy(
+    val LEGACY = V1_9_25_17.copy(
         id = "oplus-keyboard-legacy",
         versionNamePrefixes = emptySet(),
         versionNameBelow = "1.9.25.17",
         versionCode = null,
-        versionCodeBelow = CURRENT_VERSION_CODE,
+        versionCodeBelow = V1_9_25_17_VERSION_CODE,
         defaultFstPair = 9 to 11,
     )
 
-    private val ALL = listOf(CURRENT, LEGACY)
+    /**
+     * 1.10.23.17 native/obfuscation differences from 1.9.25.17:
+     * - AssetsUtils#d(Context,boolean,Continuation) -> #c(Context,boolean)
+     * - WubiExtVocabularyDownloadManager G -> F
+     * - libokim_shared.so / libengine_jni.so rebuilt; ABI offsets re-resolved by ELF symbols
+     *   and Z-wildcard patch sites re-aligned in RetrieverWubi::itn_traverse_wubi.
+     */
+    val CURRENT = V1_9_25_17.copy(
+        id = "oplus-keyboard-1.10.23.17",
+        versionNamePrefixes = setOf("1.10.23.17"),
+        versionCode = V1_10_23_17_VERSION_CODE,
+        resources = V1_9_25_17.resources.copy(
+            resourceRefreshMethods = listOf("c"),
+            resourceRefreshSync = true,
+            vocabularyClass = "com.oplus.keyboard.settings.vocabulary.F",
+        ),
+        nativeAbi = NativeAbiProfile(
+            engineLibrary = "libengine_jni.so",
+            okimLibrary = "libokim_shared.so",
+            getEngineOffset = 0x1219c,
+            engineSdkOffset = 0x8,
+            getSessionOffset = 0x1ebee8,
+            sessionResourceModuleOffset = 0x10,
+            acquireFstOffset = 0x1c4f18,
+            builderCtorOffset = 0x1ad3ec,
+            getBestIncodesOffset = 0x1ae98c,
+            resWubiOpenOffset = 0x1af174,
+            resWubiGetCodeOffset = 0x1af3d4,
+            builderBuildOffset = 0x1ad520,
+            builderOutPtrOffset = 0x150,
+            builderOutLenOffset = 0x158,
+            builderOutCapOffset = 0x160,
+            builderAllocSize = 0x200,
+            fstScanIds = intArrayOf(3, 4, 6, 7, 17, 20),
+            zWildcardOffsets = intArrayOf(0x1d06fc, 0x1d0a9c),
+            zWildcardEnabledBytes = byteArrayOf(
+                0x42.toByte(), 0x0f.toByte(), 0x80.toByte(), 0x52.toByte(),
+                0x81.toByte(), 0x0a.toByte(), 0x00.toByte(), 0x54.toByte(),
+            ),
+            zWildcardDisabledBytes = byteArrayOf(
+                0x62.toByte(), 0x0f.toByte(), 0x80.toByte(), 0x52.toByte(),
+                0x54.toByte(), 0x00.toByte(), 0x00.toByte(), 0x14.toByte(),
+            ),
+        ),
+    )
+
+    private val ALL = listOf(CURRENT, V1_9_25_17, LEGACY)
 
     fun detect(info: ApplicationInfo, loader: ClassLoader): KeyboardProfile {
         val versionName = readString(info, "versionName")

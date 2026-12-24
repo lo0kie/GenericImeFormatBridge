@@ -3,6 +3,7 @@ package com.lookie.genericime
 import android.content.Context
 import android.util.Log
 import com.lookie.genericime.compat.TargetRuntime
+import com.lookie.genericime.compat.ResourceHookProfile
 import com.lookie.genericime.core.GenericImeRuntime
 import com.lookie.genericime.core.RuntimeShadow
 import com.lookie.genericime.schema.SchemaStateStore
@@ -23,7 +24,7 @@ internal object ResourceHookInstaller {
         val hook = TargetRuntime.current.resources
         val clazz = hook.resourceUtilClasses.firstNotNullOfOrNull { findClass(it, loader) } ?: return
         val methods = declaredMethods(clazz).filter { method ->
-            method.name in hook.resourceRefreshMethods && matchesResourceD(method)
+            method.name in hook.resourceRefreshMethods && matchesResourceD(hook, method)
         }
         if (methods.isEmpty()) {
             Log.i(TAG, "${clazz.name}#${hook.resourceRefreshMethods}(Context,boolean,Continuation) not found")
@@ -40,10 +41,8 @@ internal object ResourceHookInstaller {
         }
     }
 
-    private fun matchesResourceD(method: Method): Boolean {
+    private fun matchesResourceD(profile: ResourceHookProfile, method: Method): Boolean {
         val types = method.parameterTypes
-        if (types.size != 3) return false
-
         var hasContext = false
         var hasBoolean = false
         var hasContinuation = false
@@ -59,7 +58,11 @@ internal object ResourceHookInstaller {
                 hasContinuation = true
             }
         }
-        return hasContext && hasBoolean && hasContinuation
+        return if (profile.resourceRefreshSync) {
+            types.size == 2 && hasContext && hasBoolean && method.returnType == java.lang.Boolean.TYPE
+        } else {
+            types.size == 3 && hasContext && hasBoolean && hasContinuation
+        }
     }
 
     private fun hookKernelRestarts(loader: ClassLoader) {
