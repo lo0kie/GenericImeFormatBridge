@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.lookie.genericime.compat.TargetRuntime
 import com.lookie.genericime.core.GenericImeRuntime
+import com.lookie.genericime.core.RuntimeShadow
+import com.lookie.genericime.schema.SchemaStateStore
 import java.io.File
 import java.lang.reflect.Method
 import kotlin.coroutines.Continuation
@@ -104,6 +106,7 @@ internal object ResourceHookInstaller {
                 hook(method, label) { chain ->
                     val args = safeArgs(chain)
                     logFiles("I before", args)
+                    deactivateForHostVocabulary(args)
                     val result = chain.proceed()
                     logFiles("I after", args)
                     if (shouldRestore(args)) stage("I after restore")
@@ -126,6 +129,7 @@ internal object ResourceHookInstaller {
                 hook(method, label) { chain ->
                     val args = safeArgs(chain)
                     logFiles("K before", args)
+                    deactivateForHostVocabulary(args)
                     val result = chain.proceed()
                     logFiles("K after", args)
                     if (shouldRestore(args)) stage("K after restore")
@@ -201,6 +205,34 @@ internal object ResourceHookInstaller {
             }
             name in names
         }
+    }
+
+    /**
+     * Host-side vocabulary restore/delete acts on files/resources/wb*.bin. While our
+     * shadow is active the engine would keep reading the custom dictionary, so hand
+     * control back to the host before proceeding.
+     */
+    private fun deactivateForHostVocabulary(args: List<Any?>) {
+        if (RuntimeShadow.activeDir() == null) return
+        val root = runCatching { File(GenericImeRuntime.RES_FILES).canonicalPath }.getOrNull() ?: return
+        val names = TargetRuntime.current.dictionaryNames
+        val hits = args.mapNotNull { value ->
+            val file = when (value) {
+                is File -> value
+                is String -> File(value)
+                else -> null
+            }
+            if (file == null || file.name !in names) return@mapNotNull null
+            val path = runCatching { file.canonicalPath }.getOrNull() ?: return@mapNotNull null
+            path.takeIf { it.startsWith(root + File.separator) }
+        }
+        if (hits.isEmpty()) return
+        Log.i(TAG, "host vocabulary operation on ${hits.joinToString()}; deactivating runtime shadow")
+        RuntimeShadow.deactivate()
+        runCatching { SchemaStateStore.clear() }
+            .onFailure { Log.w(TAG, "clear state for host vocabulary failed error=${describe(it)}") }
+        runCatching { File(GenericImeRuntime.STAGING).delete() }.let { }
+        runCatching { ShortCodePriorityHook.reload() }.let { }
     }
 
     private fun hasCustomState(): Boolean {

@@ -73,10 +73,15 @@ class SchemaImportReceiver : BroadcastReceiver() {
                         Log.w(TAG, "shared handoff dir unavailable: ${dir.absolutePath}")
                         continue
                     }
-                    throw IOException("mkdir failed: ${dir.absolutePath}")
-                }
-                writeBytesAtomic(File(dir, remoteName), bytes)
-                writeBytesAtomic(File(dir, SchemaImportCoordinator.REMOTE_APPLIED), appliedBytes)
+                throw IOException("mkdir failed: ${dir.absolutePath}")
+            }
+            val write = if (dir.absolutePath == SchemaImportCoordinator.SHARED_DIR) {
+                ::writeTextTruncating
+            } else {
+                ::writeBytesAtomic
+            }
+                write(File(dir, remoteName), bytes)
+                write(File(dir, SchemaImportCoordinator.REMOTE_APPLIED), appliedBytes)
             }
 
             Log.i(

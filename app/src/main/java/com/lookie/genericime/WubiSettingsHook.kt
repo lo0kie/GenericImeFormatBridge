@@ -56,6 +56,16 @@ internal object WubiSettingsHook {
     private fun newImportExecutor() = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "GenericImeImport").apply { isDaemon = true }
     }
+    private fun ensureImportExecutor() {
+        if (importExecutor.isShutdown || importExecutor.isTerminated) {
+            synchronized(this) {
+                if (importExecutor.isShutdown || importExecutor.isTerminated) {
+                    importExecutor = newImportExecutor()
+                    Log.i(TAG, "$FIELD: importExecutor recreated after hot reload")
+                }
+            }
+        }
+    }
     private val states = WeakHashMap<Any, UiState>()
     @Volatile private var pendingImportSlot = 0
     @Volatile private var currentFragment: Any? = null
@@ -222,6 +232,7 @@ internal object WubiSettingsHook {
 
     fun install(loader: ClassLoader) {
 
+        ensureImportExecutor()
         val reflection = runCatching { Reflection(loader, TargetRuntime.current.settings) }
             .onFailure { Log.e(TAG, "$FIELD: androidx.preference reflection failed key=$IMPORT_KEY", it) }
             .getOrNull() ?: return
@@ -1013,7 +1024,9 @@ internal object WubiSettingsHook {
         }
         val appContext = context.applicationContext
         showImportPlaceholder(fragment, parent, reflection, state, displayName)
-        importExecutor.execute {
+        ensureImportExecutor()
+        val submitted = runCatching {
+            importExecutor.execute {
             val ok = runCatching {
                 SchemaImportCoordinator.importFromUri(uri, appContext, slot, displayName)
             }.onFailure { Log.e(TAG, "$FIELD: importFromUri failed key=$IMPORT_KEY slot=$slot", it) }
@@ -1027,6 +1040,17 @@ internal object WubiSettingsHook {
                     .onFailure { Log.e(TAG, "$FIELD: refresh after import failed key=$IMPORT_KEY slot=$slot", it) }
                 if (ok) restartKernel(reflection)
                 importBusy.set(false)
+            }
+            }
+        }.onFailure {
+            Log.e(TAG, "$FIELD: importExecutor rejected key=$IMPORT_KEY slot=$slot", it)
+            importBusy.set(false)
+        }.isSuccess
+        if (!submitted) {
+            Handler(Looper.getMainLooper()).post {
+                pendingImportSlot = 0
+                state.pendingImportSlot = 0
+                removeImportPlaceholder(parent, reflection)
             }
         }
     }

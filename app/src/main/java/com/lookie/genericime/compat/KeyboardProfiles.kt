@@ -124,7 +124,8 @@ internal data class KeyboardProfile(
     val zWildcardStateFile: String get() = "$filesDir/genericime_settings/z_wildcard_enabled"
     val shortCodePriorityStateFile: String get() = "$filesDir/genericime_settings/short_code_priority_enabled"
     val nativeLibraryDir: String get() = "$filesDir/native"
-    val stagingFile: String get() = "$resourcesDir/$stagingName"
+    val stagingDir: String get() = "$genericimeDir/staging"
+    val stagingFile: String get() = "$stagingDir/$stagingName"
     val formatParams: Map<String, String>
         get() = mapOf(
             "builderAdapter" to builderAdapter,

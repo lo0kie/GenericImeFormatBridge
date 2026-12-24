@@ -5,9 +5,11 @@ import android.content.Context
 import androidx.core.net.toUri
 import android.net.Uri
 import android.util.Log
+import com.lookie.genericime.ShortCodePriorityHook
 import com.lookie.genericime.compat.KeyboardProfile
 import com.lookie.genericime.compat.TargetRuntime
 import com.lookie.genericime.core.GenericImeRuntime
+import com.lookie.genericime.core.RuntimeShadow
 import com.lookie.genericime.format.BuilderDecl
 import com.lookie.genericime.format.FormatBuildPlan
 import com.lookie.genericime.format.FormatIds
@@ -136,6 +138,9 @@ object SchemaImportCoordinator {
         var mode = ""
         var fstPair = DEFAULT_FST_PAIR
         try {
+            if (!isAllowedImportPath(path)) {
+                throw SecurityException("import path outside allowed directories: $path")
+            }
             val file = File(path)
             if (!file.isFile) throw FileNotFoundException("not a file: $path")
             val bytes = file.readBytes()
@@ -167,6 +172,9 @@ object SchemaImportCoordinator {
         var fstPair = DEFAULT_FST_PAIR
         try {
             val resolver: ContentResolver = context.contentResolver
+            if (uri.scheme == "file" && !isAllowedImportPath(uri.path.orEmpty())) {
+                throw SecurityException("import uri outside allowed directories: $uri")
+            }
             val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: throw FileNotFoundException("cannot open uri: $uri")
             val leaf = uri.lastPathSegment?.substringAfterLast('/') ?: name ?: "import"
@@ -180,6 +188,20 @@ object SchemaImportCoordinator {
             writeFailedState(slot, schemaId, version, sourceSha, mode, fstPair, error = error)
             logEvent(slot, schemaId, version, sourceSha, mode, STATUS_FAILED, error = error)
             false
+        }
+    }
+
+    /** Only accept import sources from the module-owned handoff directories. */
+    fun isAllowedImportPath(path: String): Boolean {
+        val canonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return false
+        val roots = listOf(
+            SHARED_DIR,
+            "${TargetRuntime.current.filesDir}/format_import",
+            "${GenericImeRuntime.GENERICIME_DIR}/imports",
+        )
+        return roots.any { root ->
+            runCatching { canonical.startsWith(File(root).canonicalPath + File.separator) }
+                .getOrDefault(false)
         }
     }
 
@@ -204,6 +226,8 @@ object SchemaImportCoordinator {
         var previousStage: File? = null
         var stateWritten = false
         var committed = false
+        var slotDir: File? = null
+        var slotBackup: File? = null
         Log.i(TAG, "import format=${format ?: "-"} formatVersion=${formatVersion ?: "-"} pendingName=$pendingName")
 
         try {
@@ -235,6 +259,11 @@ object SchemaImportCoordinator {
 
             val tempDir = File(SchemeRegistryStore.slotDir(slot) + ".tmp")
             deleteRecursively(tempDir)
+            slotDir = File(SchemeRegistryStore.slotDir(slot))
+            slotBackup = File(slotDir.parentFile, "${slotDir.name}.prev")
+            val dir = slotDir
+            val backup = slotBackup
+            deleteRecursively(backup)
             if (!tempDir.mkdirs()) throw IOException("mkdir failed: ${tempDir.absolutePath}")
             val tempTables = File(tempDir, "tables")
             if (!tempTables.mkdirs()) throw IOException("mkdir failed: ${tempTables.absolutePath}")
@@ -367,17 +396,28 @@ object SchemaImportCoordinator {
             )
             stateWritten = true
             DigestUtil.copyAtomic(slotOutput, stage, backup = false)
-            if (!GenericImeRuntime.stageIfPresent(outputSha, prevalidated = true)) {
-                throw IOException("stageIfPresent returned false")
+            if (!GenericImeRuntime.stageIfPresent(outputSha, prevalidated = true) ||
+                RuntimeShadow.activeDir() == null
+            ) {
+                throw IOException("stageIfPresent did not activate runtime shadow")
             }
 
-            val slotDir = File(SchemeRegistryStore.slotDir(slot))
-            deleteRecursively(slotDir)
-            if (!slotDir.mkdirs()) throw IOException("mkdir failed: ${slotDir.absolutePath}")
-            tempDir.listFiles()?.forEach { child ->
-                moveRecursively(child, File(slotDir, child.name))
+            if (dir.exists() && !dir.renameTo(backup)) {
+                throw IOException("cannot back up existing slot dir: ${dir.absolutePath}")
             }
-            deleteRecursively(tempDir)
+            val swapped = runCatching {
+                if (!dir.mkdirs()) throw IOException("mkdir failed: ${dir.absolutePath}")
+                tempDir.listFiles()?.forEach { child ->
+                    moveRecursively(child, File(dir, child.name))
+                }
+                deleteRecursively(tempDir)
+            }.onFailure {
+                deleteRecursively(dir)
+                if (backup.exists() && !backup.renameTo(dir)) {
+                    Log.e(TAG, "failed to restore slot dir backup ${backup.absolutePath}")
+                }
+            }.isSuccess
+            if (!swapped) throw IOException("slot directory swap failed")
 
             val finalInputs = FormatRegistry.legacyInputPaths(finalTables.mapValues { File(it.value) }, profile)
             val entry = pendingEntry.copy(inputPaths = finalInputs)
@@ -396,11 +436,14 @@ object SchemaImportCoordinator {
             writeEntryJson(entry)
             stateWritten = false
             committed = true
+            runCatching { if (backup.exists()) deleteRecursively(backup) }.let { }
             runCatching { previousStage?.delete() }.let { }
 
             runCatching { writeAppliedLedger(sourceSha, entry.id, entry.version, entry.mode) }
                 .onFailure { Log.w(TAG, "write applied ledger failed error=${it.message}") }
             exportRegistry()
+            runCatching { ShortCodePriorityHook.reload() }
+                .onFailure { Log.w(TAG, "reload short code ranks after import failed error=${describe(it)}") }
             logEvent(
                 slot, entry.id, entry.version, sourceSha, entry.mode, STATUS_ACTIVE,
                 "outputSha256=$outputSha outputSize=$outputSize fstPair=${fstPair.first}/${fstPair.second}"
@@ -408,6 +451,12 @@ object SchemaImportCoordinator {
             return true
         } catch (t: Throwable) {
             val error = describe(t)
+            if (slotBackup != null && slotBackup.exists() && slotDir != null) {
+                deleteRecursively(slotDir)
+                if (!slotBackup.renameTo(slotDir)) {
+                    Log.e(TAG, "rollback slot dir failed backup=${slotBackup.absolutePath}")
+                }
+            }
             if (stateWritten && !committed) {
                 restorePreviousRuntime(previousRegistry, previousState, previousStage)
             }
@@ -487,6 +536,7 @@ object SchemaImportCoordinator {
             val stage = File(GenericImeRuntime.STAGING)
             previousStage = backupStageForRollback(stage)
             val activeEntry = entry.copy(outputSha256 = sha, outputSize = output.length(), status = STATUS_ACTIVE)
+            stateWritten = true
             SchemeRegistryStore.write(
                 registry.copy(
                     activeSlot = slot,
@@ -499,14 +549,17 @@ object SchemaImportCoordinator {
             SchemaStateStore.write(
                 stateFor(activeEntry, SchemaStateStore.STATUS_ACTIVE, "switched to slot=$slot")
             )
-            stateWritten = true
             DigestUtil.copyAtomic(output, stage, backup = false)
-            if (!GenericImeRuntime.stageIfPresent(sha, prevalidated = true)) throw IOException("stageIfPresent returned false")
+            if (!GenericImeRuntime.stageIfPresent(sha, prevalidated = true) ||
+                RuntimeShadow.activeDir() == null
+            ) throw IOException("stageIfPresent did not activate runtime shadow")
             stateWritten = false
             runCatching { previousStage?.delete() }.let { }
             runCatching { writeAppliedLedger(activeEntry.sourceSha256, activeEntry.id, activeEntry.version, activeEntry.mode) }
                 .onFailure { Log.w(TAG, "write applied ledger failed error=${it.message}") }
             exportRegistry()
+            runCatching { ShortCodePriorityHook.reload() }
+                .onFailure { Log.w(TAG, "reload short code ranks after switch failed error=${describe(it)}") }
             logEvent(slot, schemaId, version, sourceSha, mode, STATUS_ACTIVE, "switched outputSha256=$sha")
             return true
         } catch (t: Throwable) {
@@ -534,20 +587,19 @@ object SchemaImportCoordinator {
             mode = entry.mode
             val wasActive = SchemeRegistryStore.read().activeSlot == slot
 
-            deleteRecursively(File(SchemeRegistryStore.slotDir(slot)))
             SchemeRegistryStore.remove(slot)
             val registry = SchemeRegistryStore.read()
             if (registry.activeSlot == slot) {
                 SchemeRegistryStore.write(registry.copy(activeSlot = 0))
             }
+            deleteRecursively(File(SchemeRegistryStore.slotDir(slot)))
             exportRegistry()
             logEvent(slot, schemaId, version, sourceSha, mode, STATUS_SKIPPED, "deleted")
 
             if (!wasActive) return@synchronized true
             // Deleting the active scheme always falls back to the built-in dictionary,
             // matching the delete confirmation dialog; other imported slots stay saved.
-            runCatching { SchemaStateStore.clear() }
-                .onFailure { Log.w(TAG, "deleteScheme clear state failed error=${describe(it)}") }
+            SchemaStateStore.clear()
             return@synchronized restoreDefaultLocked(clearCustom = false)
         } catch (t: Throwable) {
             val error = describe(t)
@@ -564,10 +616,8 @@ object SchemaImportCoordinator {
     fun activateBuiltIn(): Boolean = synchronized(LOCK) {
         val registry = SchemeRegistryStore.read()
         if (registry.activeSlot == 0) return@synchronized true
-        runCatching { SchemeRegistryStore.write(registry.copy(activeSlot = 0)) }
-            .onFailure { Log.w(TAG, "activateBuiltIn write registry failed error=${describe(it)}") }
-        runCatching { SchemaStateStore.clear() }
-            .onFailure { Log.w(TAG, "activateBuiltIn clear state failed error=${describe(it)}") }
+        SchemeRegistryStore.write(registry.copy(activeSlot = 0))
+        SchemaStateStore.clear()
         restoreDefaultLocked(clearCustom = false)
     }
 
@@ -578,29 +628,55 @@ object SchemaImportCoordinator {
                 clearCustomStateLocked()
                 cleared = true
             } catch (t: Throwable) {
-                Log.w(TAG, "restoreDefault clear custom state failed error=${describe(t)}")
+                Log.e(TAG, "restoreDefault clear custom state failed error=${describe(t)}")
+                return false
             }
         }
-        val stage = File(GenericImeRuntime.STAGING)
-        fun clearStaging() {
-            runCatching {
-                if (stage.exists() && !stage.delete()) {
-                    Log.w(TAG, "delete staging failed: ${stage.absolutePath}")
-                }
-            }.let { }
+        try {
+            SchemaStateStore.clear()
+        } catch (t: Throwable) {
+            Log.e(TAG, "restoreDefault clear state failed error=${describe(t)}")
+            return false
         }
-        clearStaging()
+        val stage = File(GenericImeRuntime.STAGING)
+        runCatching {
+            if (stage.exists() && !stage.delete()) {
+                Log.w(TAG, "delete staging failed: ${stage.absolutePath}")
+            }
+        }.let { }
 
+        // Host files/resources/wb*.bin are OEM-owned: RuntimeShadow.prepare() restored
+        // them once before the shadow was first activated. Deactivating the shadow is
+        // enough to return the engine to the OEM dictionary; never write staging/OEM here.
+        if (!RuntimeShadow.deactivate()) {
+            Log.e(TAG, "restoreDefault failed to deactivate runtime shadow")
+            return false
+        }
         runCatching { GenericImeRuntime.prepare() }
             .onFailure { Log.w(TAG, "prepare during restoreDefault failed error=${describe(it)}") }
+        exportRegistry()
+        runCatching { ShortCodePriorityHook.reload() }
+            .onFailure { Log.w(TAG, "reload short code ranks after restoreDefault failed error=${describe(it)}") }
+        logEvent(
+            0, "default", "oem", "", MODE_PREBUILT, STATUS_DEFAULT,
+            "cleared=$cleared oemAsset=${profile.defaultOemAsset} shadow=deactivated"
+        )
+        return true
+    }
 
+    /**
+     * Extract the installed host APK's OEM dictionary asset into [tmp], validate it
+     * as OWBD and return its SHA-256. Shared by OEM restore and the runtime-shadow
+     * baseline migration.
+     */
+    internal fun extractOemAssetTo(tmp: File): String {
+        val profile = TargetRuntime.current
         val oemAsset = profile.defaultOemAsset
-        val oemResult = runCatching {
-            val apk = targetApkSourceDir()
-                ?: throw IOException("target APK sourceDir unavailable")
-            stage.parentFile?.mkdirs()
-            val tmp = File(stage.parentFile, "${stage.name}.oem.tmp")
-            if (tmp.exists() && !tmp.delete()) throw IOException("delete stale OEM tmp failed: ${tmp.absolutePath}")
+        val apk = targetApkSourceDir()
+            ?: throw IOException("target APK sourceDir unavailable")
+        tmp.parentFile?.mkdirs()
+        if (tmp.exists() && !tmp.delete()) throw IOException("delete stale OEM tmp failed: ${tmp.absolutePath}")
+        try {
             ZipFile(apk).use { zip ->
                 val entry = zip.getEntry(oemAsset)
                     ?: throw IOException("missing OEM asset $oemAsset in $apk")
@@ -609,37 +685,15 @@ object SchemaImportCoordinator {
                     FileOutputStream(tmp).use { output -> input.copyTo(output, 64 * 1024) }
                 }
             }
-            // Streaming equivalent of FormatRegistry.validator(profile.outputFormat).isValid
-            // plus SHA-256 in one pass over the ~4MB OEM dictionary.
-            runCatching {
-                val (valid, sha) = FormatRegistry.validateAndSha256(profile.outputFormat, tmp)
-                if (!valid) {
-                    throw IOException("invalid OEM asset $oemAsset size=${tmp.length()} sha256=$sha")
-                }
-                Files.move(tmp.toPath(), stage.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                sha
-            }.onFailure { runCatching { tmp.delete() }.let { } }.getOrThrow()
+            val (valid, sha) = FormatRegistry.validateAndSha256(profile.outputFormat, tmp)
+            if (!valid) {
+                throw IOException("invalid OEM asset $oemAsset size=${tmp.length()} sha256=$sha")
+            }
+            return sha
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }.let { }
+            throw t
         }
-        val staged = oemResult.getOrNull()?.let { sha ->
-            runCatching { GenericImeRuntime.stageIfPresent(sha, prevalidated = true) }
-                .onFailure { Log.e(TAG, "stageIfPresent during restoreDefault failed", it) }
-                .getOrDefault(false)
-        } ?: false
-        exportRegistry()
-        if (staged) {
-            logEvent(
-                0, "default", "oem", oemResult.getOrNull().orEmpty(), MODE_PREBUILT, STATUS_DEFAULT,
-                "cleared=$cleared oemAsset=$oemAsset staged=true"
-            )
-            return true
-        }
-        clearStaging()
-        logEvent(
-            0, "default", "oem", "", MODE_PREBUILT, STATUS_DEFAULT,
-            "cleared=$cleared oemAsset=$oemAsset fallback to OEM natural recovery",
-            oemResult.exceptionOrNull()?.let(::describe)
-        )
-        return true
     }
 
     private fun countTableEntries(tables: Map<String, String>): Long {
@@ -668,7 +722,8 @@ object SchemaImportCoordinator {
 
     private fun targetApkSourceDir(): String? {
         val context = currentContext()
-        val direct = context?.applicationInfo?.sourceDir
+        val direct = context?.takeIf { it.packageName == profile.targetPackage }
+            ?.applicationInfo?.sourceDir
         if (!direct.isNullOrBlank()) return direct
         val pm = context?.packageManager ?: return null
         return runCatching { pm.getApplicationInfo(profile.targetPackage, 0).sourceDir }
@@ -883,7 +938,7 @@ object SchemaImportCoordinator {
             .put("mode", mode)
             .put("time", System.currentTimeMillis())
         writeJsonAtomic(File(LOCAL_APPLIED), json)
-        runCatching { writeJsonAtomic(File(SHARED_APPLIED), json) }
+        runCatching { writeJsonTruncating(File(SHARED_APPLIED), json) }
             .onFailure { Log.w(TAG, "write shared applied failed error=${it.message}") }
     }
 
@@ -892,7 +947,7 @@ object SchemaImportCoordinator {
             .put("status", "CLEARED")
             .put("time", System.currentTimeMillis())
         runCatching { writeJsonAtomic(File(LOCAL_APPLIED), cleared) }.let { }
-        runCatching { writeJsonAtomic(File(SHARED_APPLIED), cleared) }.let { }
+        runCatching { writeJsonTruncating(File(SHARED_APPLIED), cleared) }.let { }
     }
 
     private fun exportRegistry() {
@@ -911,6 +966,7 @@ object SchemaImportCoordinator {
         runCatching {
             if (state != null) SchemaStateStore.write(state) else SchemaStateStore.clear()
         }.onFailure { Log.w(TAG, "restore previous state failed error=${it.message}") }
+        if (state == null) RuntimeShadow.deactivate()
         runCatching {
             val stage = File(GenericImeRuntime.STAGING)
             if (stageBackup != null && stageBackup.isFile) {
@@ -1040,14 +1096,50 @@ internal fun readJsonObject(bytes: ByteArray?): JSONObject? {
     }
 }
 
-internal fun writeBytesAtomic(file: File, bytes: ByteArray) {
+private fun ensureParentDir(file: File) {
     val dir = file.parentFile
     if (dir != null && !dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
         throw IOException("mkdir failed: ${dir.absolutePath}")
     }
+}
+
+/** Atomic write for module-private files: unique temp file, fsync, rename. */
+internal fun writeBytesAtomic(file: File, bytes: ByteArray) {
+    val dir = file.parentFile
+    ensureParentDir(file)
+    val tmp = File(dir, "${file.name}.tmp.${System.nanoTime()}")
+    try {
+        FileOutputStream(tmp, false).use { out ->
+            out.write(bytes)
+            out.flush()
+            out.fd.sync()
+        }
+        val renamed = runCatching { tmp.renameTo(file) }.getOrDefault(false) ||
+            runCatching {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }.isSuccess
+        if (!renamed) throw IOException("atomic rename failed: ${file.absolutePath}")
+        applySharedPermissions(file, dir)
+    } finally {
+        if (tmp.exists()) runCatching { tmp.delete() }.let { }
+    }
+}
+
+/** In-place truncate for shared /data/local/tmp handoff files under a sticky-bit dir. */
+internal fun writeTextTruncating(file: File, bytes: ByteArray) {
+    val dir = file.parentFile
+    ensureParentDir(file)
     // Shared /data/local/tmp handoff files may be owned by shell from adb push.
     // In-place truncate avoids delete/rename failures under the sticky-bit dir.
-    FileOutputStream(file).use { it.write(bytes) }
+    FileOutputStream(file).use {
+        it.write(bytes)
+        it.flush()
+        it.fd.sync()
+    }
+    applySharedPermissions(file, dir)
+}
+
+private fun applySharedPermissions(file: File, dir: File?) {
     runCatching {
         file.setReadable(true, false)
         file.setWritable(true, false)
@@ -1058,4 +1150,8 @@ internal fun writeBytesAtomic(file: File, bytes: ByteArray) {
 
 internal fun writeJsonAtomic(file: File, json: JSONObject) {
     writeBytesAtomic(file, json.toString().toByteArray(StandardCharsets.UTF_8))
+}
+
+internal fun writeJsonTruncating(file: File, json: JSONObject) {
+    writeTextTruncating(file, json.toString().toByteArray(StandardCharsets.UTF_8))
 }

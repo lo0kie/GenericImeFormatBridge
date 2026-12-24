@@ -416,7 +416,10 @@ internal object ShortCodePriorityHook {
         )
     }
 
-    fun reload() = loadRanks()
+    fun reload() {
+        enabledCache = null
+        loadRanks()
+    }
 
     private fun loadRanks() {
         val activeSlot = runCatching {

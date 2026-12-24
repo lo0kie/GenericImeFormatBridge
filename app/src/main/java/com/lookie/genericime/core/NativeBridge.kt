@@ -33,9 +33,19 @@ object NativeBridge {
     }
 
     fun ensureLoaded(libraryPath: String? = null) {
-        if (loaded.compareAndSet(false, true)) {
-            if (libraryPath != null) System.load(libraryPath) else System.loadLibrary(LIB)
-            GenericLog.nativeI("loaded $LIB from ${libraryPath ?: "classloader"}")
+        if (!loaded.get()) {
+            synchronized(abiLock) {
+                if (!loaded.get()) {
+                    try {
+                        if (libraryPath != null) System.load(libraryPath) else System.loadLibrary(LIB)
+                        loaded.set(true)
+                        GenericLog.nativeI("loaded $LIB from ${libraryPath ?: "classloader"}")
+                    } catch (t: Throwable) {
+                        GenericLog.nativeE("load $LIB failed", t)
+                        throw t
+                    }
+                }
+            }
         }
         applyPendingAbi()
     }

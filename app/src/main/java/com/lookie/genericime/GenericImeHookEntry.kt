@@ -40,10 +40,19 @@ object GenericImeHookEntry : YukiHookXposedModule {
             TargetRuntime.install(profile)
             NativeBridge.configure(profile.nativeAbi)
             runCatching {
+                RuntimeShadowHook.install(loader)
+            }.onFailure {
+                GenericLog.e("install runtimeShadowHook failed target=$TARGET", it)
+            }
+            runCatching {
                 KeyboardHookInstaller.install(loader)
+            }.onFailure {
+                GenericLog.e("install keyboardHookInstaller failed target=$TARGET", it)
+            }
+            runCatching {
                 ResourceHookInstaller.install(loader)
             }.onFailure {
-                GenericLog.e("install hook failed target=$TARGET", it)
+                GenericLog.e("install resourceHookInstaller failed target=$TARGET", it)
             }
             runCatching {
                 WubiSettingsHook.install(loader)

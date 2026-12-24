@@ -39,8 +39,10 @@ object GenericImeRuntime {
     private data class ValidationValue(val key: ValidationKey, val valid: Boolean, val sha: String)
     @Volatile private var lastValidation: ValidationValue? = null
     private val digestCache = HashMap<ValidationKey, String>()
+    private val legacyMigrationMarker get() = File(GENERICIME_DIR, ".legacy_staging_migrated")
 
     private fun validateCached(file: File): Pair<Boolean, String> {
+        if (file.absolutePath == STAGING) return FormatRegistry.validateAndSha256(profile.outputFormat, file)
         val key = ValidationKey(file.absolutePath, file.length(), file.lastModified())
         val hit = lastValidation
         if (hit != null && hit.key == key) return hit.valid to hit.sha
@@ -50,6 +52,7 @@ object GenericImeRuntime {
     }
 
     private fun sha256Cached(file: File): String = synchronized(digestCache) {
+        if (file.absolutePath == STAGING) return DigestUtil.sha256Hex(file)
         val key = ValidationKey(file.absolutePath, file.length(), file.lastModified())
         digestCache[key] ?: DigestUtil.sha256Hex(file).also {
             if (digestCache.size > 16) digestCache.clear()
@@ -59,11 +62,14 @@ object GenericImeRuntime {
 
     fun prepare() {
         if (!prepared.compareAndSet(false, true)) return
-        synchronized(runtimeLock) {
+        try {
+            synchronized(runtimeLock) {
             val state = readState()
             val keepImported = keepsImportedTables(state)
             File(RES_FILES).mkdirs()
             File(GENERICIME_DIR).mkdirs()
+            File(profile.stagingDir).mkdirs()
+            migrateLegacyStaging()
             File(NATIVE_DIR).mkdirs()
             if (profile.defaultAsset == null) {
                 val legacyDefaultTable = File(GENERICIME_DIR, "wb86.txt")
@@ -89,7 +95,53 @@ object GenericImeRuntime {
                     "defaultOemAsset=$OEM_ASSET nativeUpdated=$nativeUpdated " +
                     "keepImported=$keepImported status=${state?.status ?: "NONE"}"
             )
+            }
+        } catch (t: Throwable) {
+            prepared.set(false)
+            throw t
         }
+    }
+
+    /**
+     * Old builds kept the staged custom dictionary in files/resources/wb_custom.bin.
+     * Move it to the module-owned staging directory so files/resources contains only
+     * host resources (and no longer receives writes from us).
+     */
+    private fun migrateLegacyStaging() {
+        val doneMarker = legacyMigrationMarker
+        if (doneMarker.isFile) return
+        val legacy = File(profile.resourcesDir, profile.stagingName)
+        if (!legacy.isFile) {
+            runCatching { doneMarker.writeText("v1\n") }.let { }
+            return
+        }
+        val (valid, sha) = FormatRegistry.validateAndSha256(profile.outputFormat, legacy)
+        if (!valid || legacy.length() < 16) {
+            Log.e(TAG, "legacy staging invalid size=${legacy.length()} sha256=$sha path=${legacy.absolutePath}")
+            runCatching { doneMarker.writeText("v1\n") }.let { }
+            return
+        }
+        val current = File(STAGING)
+        if (current.isFile) {
+            if (legacy.delete()) Log.i(TAG, "removed stale legacy staging ${legacy.absolutePath}")
+            runCatching { doneMarker.writeText("v1\n") }.let { }
+            return
+        }
+        current.parentFile?.mkdirs()
+        val moved = runCatching {
+            Files.move(legacy.toPath(), current.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }.isSuccess
+        if (moved) {
+            Log.i(TAG, "migrated legacy staging -> ${current.absolutePath} size=${current.length()}")
+        } else {
+            val copied = runCatching { legacy.copyTo(current, overwrite = true) }.isSuccess
+            if (copied) Log.i(TAG, "copied legacy staging -> ${current.absolutePath} size=${current.length()}")
+            else Log.e(TAG, "legacy staging migration failed from ${legacy.absolutePath}")
+        }
+        if (current.isFile && legacy.delete()) {
+            Log.i(TAG, "removed legacy staging after migration ${legacy.absolutePath}")
+        }
+        if (current.isFile) runCatching { doneMarker.writeText("v1\n") }.let { }
     }
 
     fun consumePending(): Boolean {
@@ -110,22 +162,39 @@ object GenericImeRuntime {
         synchronized(runtimeLock) {
             val staged = File(STAGING)
             if (!staged.isFile) {
+                val state = readState()
+                if (state == null || !state.status.equals(SchemaStateStore.STATUS_ACTIVE, ignoreCase = true)) {
+                    RuntimeShadow.deactivate()
+                }
                 Log.i(TAG, "stage skipped size=0 sha256=none status=NO_STAGING")
                 return false
             }
             val size = staged.length()
-            val (valid, sha) = if (prevalidated && !precomputedSha.isNullOrBlank()) {
-                true to precomputedSha
-            } else {
-                val (ok, digest) = validateCached(staged)
-                (size >= 16 && ok) to digest
-            }
+            val actualSha = sha256Cached(staged)
+            val valid = (if (prevalidated) true else validateCached(staged).first) &&
+                (precomputedSha.isNullOrBlank() || actualSha.equals(precomputedSha, ignoreCase = true))
+            val sha = actualSha
             if (!valid || size < 16) {
-                Log.e(TAG, "stage invalid size=$size sha256=$sha status=INVALID_OWBD")
+                Log.e(TAG, "stage invalid size=$size sha256=$sha expected=$precomputedSha status=INVALID_OWBD")
                 return false
             }
             val state = readState()
-            val targets = resolveTargets(state)
+            if (state == null || state.status.equals(SchemaStateStore.STATUS_FAILED, ignoreCase = true)) {
+                // No active custom scheme: never touch files/resources. Deactivating the
+                // shadow makes the host read its own OEM dictionary directly.
+                RuntimeShadow.deactivate()
+                Log.i(TAG, "stage skipped reason=NO_ACTIVE_SCHEME status=${state?.status ?: "NONE"}")
+                return true
+            }
+            val originalTargets = resolveTargets(state)
+            val shadowDir = RuntimeShadow.prepare(staged, originalTargets)
+            if (shadowDir == null) {
+                Log.e(TAG, "runtime shadow unavailable; refusing legacy target writes")
+                RuntimeShadow.deactivate()
+                return false
+            }
+            val targets = originalTargets.map { File(shadowDir, it.name) }
+            Log.i(TAG, "stage routing=shadow dir=${shadowDir.absolutePath}")
             var allOk = true
             for (target in targets) {
                 val ok = if (target.isFile && target.length() == size &&
@@ -144,10 +213,15 @@ object GenericImeRuntime {
                 Log.i(
                     TAG,
                     "stage size=$size sha256=$sha target=${target.path} " +
-                    "status=${if (ok) "OK" else "FAIL"} state=${state?.status ?: "NONE"}"
+                    "status=${if (ok) "OK" else "FAIL"} state=${state.status}"
                 )
             }
-            if (allOk && state != null && !state.status.equals(SchemaStateStore.STATUS_ACTIVE, ignoreCase = true)) {
+            if (allOk && !RuntimeShadow.activate(shadowDir)) {
+                Log.e(TAG, "shadow activation failed; refusing ACTIVE state")
+                allOk = false
+            }
+            if (!allOk) RuntimeShadow.deactivate()
+            if (allOk && !state.status.equals(SchemaStateStore.STATUS_ACTIVE, ignoreCase = true)) {
                 runCatching {
                     SchemaStateStore.write(
                         state.copy(
@@ -218,6 +292,7 @@ object GenericImeRuntime {
             } catch (t: Throwable) {
                 Log.e(TAG, "build failed status=ERROR state=$status", t)
                 if (stage.exists()) stage.delete()
+                RuntimeShadow.deactivate()
                 false
             }
         }

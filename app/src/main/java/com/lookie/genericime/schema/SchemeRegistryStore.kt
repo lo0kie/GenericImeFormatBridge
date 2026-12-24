@@ -9,6 +9,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 object SchemeRegistryStore {
     val ROOT: String get() = TargetRuntime.current.schemesDir
@@ -150,17 +152,34 @@ object SchemeRegistryStore {
     fun exportForAdb(registry: SchemeRegistry = read()) {
         try {
             val file = File(EXPORT_FILE)
-            val normalized = normalize(registry)
-            // Shared /data/local/tmp handoff dirs may be sticky or shell-owned.
-            // In-place truncate avoids delete/rename permission failures.
-            // The adb-created directory is world-writable; creating the file in
-            // place works even when File.isDirectory() is obscured by SELinux.
-            FileOutputStream(file, false).use { out ->
-                out.write(toExportJson(normalized).toString(2).toByteArray(Charsets.UTF_8))
-                out.flush()
-                out.fd.sync()
+            val bytes = toExportJson(normalize(registry)).toString(2).toByteArray(Charsets.UTF_8)
+            runCatching { file.parentFile?.mkdirs() }.let { }
+            val tmp = File(file.parentFile, "${file.name}.tmp.${System.nanoTime()}")
+            val atomic = runCatching {
+                FileOutputStream(tmp, false).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                    out.fd.sync()
+                }
+                val renamed = tmp.renameTo(file) || runCatching {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }.isSuccess
+                if (!renamed) throw IOException("rename failed: ${file.absolutePath}")
+                chmod0666(file)
+                true
+            }.onFailure {
+                Log.d(TAG, "exportForAdb atomic write failed, falling back to truncate error=${it.message}")
+                runCatching { tmp.delete() }.let { }
+            }.getOrDefault(false)
+            if (!atomic) {
+                // Shared /data/local/tmp handoff dirs may be sticky or shell-owned.
+                FileOutputStream(file, false).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                    out.fd.sync()
+                }
+                chmod0666(file)
             }
-            chmod0666(file)
         } catch (t: Throwable) {
             Log.w(TAG, "exportForAdb failed path=$EXPORT_FILE error=${t.message}", t)
         }
@@ -500,14 +519,20 @@ object SchemeRegistryStore {
             }
             if (moved) return
 
+            var copied = false
             try {
                 FileOutputStream(backup, false).use { out ->
                     out.write(file.readBytes())
                     out.flush()
                     out.fd.sync()
                 }
+                copied = true
             } catch (t: Throwable) {
                 Log.w(TAG, "corrupt backup copy failed path=${file.absolutePath} error=${t.message}", t)
+            }
+            if (!copied) {
+                Log.e(TAG, "corrupt registry backup failed, preserving original path=${file.absolutePath}")
+                return
             }
         }
 

@@ -4,6 +4,8 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
+import android.os.Process
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
@@ -21,6 +23,18 @@ class SchemaImportProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         if (mode != "r" && mode != "r:") throw FileNotFoundException("read-only provider: $mode")
         val context = context ?: throw FileNotFoundException("no provider context")
+        val callingUid = Binder.getCallingUid()
+        val hostUid = runCatching {
+            context.packageManager.getApplicationInfo("com.oplus.keyboard", 0).uid
+        }.getOrNull()
+        if (callingUid != Process.myUid() &&
+            callingUid != Process.SHELL_UID &&
+            callingUid != Process.ROOT_UID &&
+            callingUid != hostUid
+        ) {
+            Log.w(TAG, "denied provider access uid=$callingUid uri=$uri")
+            throw SecurityException("unauthorized provider caller uid=$callingUid")
+        }
         val name = when (uri.lastPathSegment) {
             "active.zip", "zip" -> SchemaImportCoordinator.REMOTE_PENDING_ZIP
             "active.txt", "txt" -> SchemaImportCoordinator.REMOTE_PENDING_TXT

@@ -1,5 +1,6 @@
 package com.lookie.genericime.schema
 
+import android.util.Log
 import com.lookie.genericime.compat.TargetRuntime
 import com.lookie.genericime.format.FormatIds
 import kotlinx.serialization.SerializationException
@@ -75,7 +76,7 @@ object SchemaStateStore {
         val text = try {
             file.readText(Charsets.UTF_8)
         } catch (e: IOException) {
-            System.err.println("SchemaStateStore: read ${file.absolutePath} failed: ${e.message}")
+            Log.w("GenericIme", "state read failed path=${file.absolutePath} error=${e.message}")
             return null
         }
         return try {
@@ -83,13 +84,22 @@ object SchemaStateStore {
             val normalized = normalizeLegacyFstPair(root)
             stateJson.decodeFromJsonElement(SchemaState.serializer(), normalized)
         } catch (e: SerializationException) {
-            System.err.println("SchemaStateStore: corrupt ${file.absolutePath}: ${e.message}")
-            file.delete()
+            Log.w("GenericIme", "corrupt state path=${file.absolutePath} error=${e.message}")
+            backupCorrupt(file)
             null
         } catch (e: IllegalArgumentException) {
-            System.err.println("SchemaStateStore: corrupt ${file.absolutePath}: ${e.message}")
-            file.delete()
+            Log.w("GenericIme", "corrupt state path=${file.absolutePath} error=${e.message}")
+            backupCorrupt(file)
             null
+        }
+    }
+
+    private fun backupCorrupt(file: File) {
+        val parent = file.parentFile ?: return
+        val backup = File(parent, "${file.name}.corrupt.${System.currentTimeMillis()}")
+        val moved = runCatching { file.renameTo(backup) }.getOrDefault(false)
+        if (!moved) {
+            Log.w("GenericIme", "corrupt state backup failed, preserving original path=${file.absolutePath}")
         }
     }
 
