@@ -116,6 +116,7 @@ internal data class KeyboardProfile(
     val resources: ResourceHookProfile,
     val settings: SettingsHookProfile,
     val nativeAbi: NativeAbiProfile,
+    val keyboardNameMethod: String = "y",
 ) {
     val filesDir: String get() = "$appDataRoot/files"
     val resourcesDir: String get() = "$filesDir/resources"
@@ -237,6 +238,7 @@ internal object KeyboardProfiles {
         id = "oplus-keyboard-1.10.23.17",
         versionNamePrefixes = setOf("1.10.23.17"),
         versionCode = V1_10_23_17_VERSION_CODE,
+        keyboardNameMethod = "E",
         resources = V1_9_25_17.resources.copy(
             resourceRefreshMethods = listOf("c"),
             resourceRefreshSync = true,

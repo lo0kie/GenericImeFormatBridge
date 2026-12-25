@@ -2,6 +2,8 @@ package com.lookie.genericime
 
 import android.content.Context
 import android.util.Log
+import com.lookie.genericime.compat.TargetRuntime
+import com.lookie.genericime.core.GenericLog
 import com.lookie.genericime.schema.SchemeRegistryStore
 import java.lang.reflect.Method
 
@@ -45,10 +47,18 @@ internal object KeyboardSwitcherLabelHook {
 
     fun install(loader: ClassLoader) {
         val keyboardTypeClass = Class.forName("com.oplus.keyboard.base.enums.KeyboardType", false, loader)
-        val labelMethod: Method = runCatching {
-            Class.forName("com.oplus.keyboard.base.util.c", false, loader)
-                .getDeclaredMethod("y", Context::class.java, keyboardTypeClass)
-        }.onFailure { Log.e(TAG, "$FIELD: toKeyboardName not found", it) }.getOrNull() ?: return
+        val utilClass = Class.forName("com.oplus.keyboard.base.util.c", false, loader)
+        val candidates = listOf(TargetRuntime.current.keyboardNameMethod, "E", "y").distinct()
+        val labelMethod: Method? = candidates.mapNotNull { name ->
+            runCatching {
+                utilClass.getDeclaredMethod(name, Context::class.java, keyboardTypeClass)
+                    .takeIf { it.returnType == String::class.java }
+            }.getOrNull()
+        }.firstOrNull()
+        if (labelMethod == null) {
+            Log.e(TAG, "$FIELD: toKeyboardName not found candidates=${candidates.joinToString()}")
+            return
+        }
 
         YukiHookBridge.classicHook(labelMethod) {
             after {
@@ -61,16 +71,15 @@ internal object KeyboardSwitcherLabelHook {
                 } else {
                     null
                 }
-                Log.i(
-                    TAG,
-                    "$FIELD: toKeyboardName type=$typeName choice=$choice original='$result' active=${active?.name}",
-                )
+                val original = result?.toString().orEmpty()
+                GenericLog.d("$FIELD: toKeyboardName type=$typeName choice=$choice original='$original' active=${active?.name}")
                 if (active != null && active.name.isNotBlank()) {
                     result = active.name
+                    GenericLog.i("$FIELD: label type=$typeName original='$original' -> '${active.name}'")
                 }
             }
         }
-        Log.i(TAG, "$FIELD: installed")
+        GenericLog.i("$FIELD: installed method=${labelMethod.name}")
     }
 
     fun dispose() = Unit
